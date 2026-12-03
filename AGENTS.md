@@ -84,6 +84,6 @@ submission whose outcome is uncertain.
 ## Secrets
 
 The local ggshield secret gate was retired on 2026-12-02 by owner decision.
-This repository has no automated secret scan: there is no CI secret scan and
-GitHub secret scanning is off, so secret protection relies on review. Never
-commit credentials.
+This repository has no CI secret scan and GitHub secret scanning is off; secret
+protection relies on the external GitGuardian Security Checks pull request check
+and review. Never commit credentials.
