@@ -235,6 +235,10 @@ func (s *JSONStore) GetWorker(id string) (Worker, error) {
 		if !found {
 			return ErrWorkerNotFound
 		}
+		worker.GateCutoff, _, err = getRecord[int64](s.tx, "gate_cutoff", id)
+		if err != nil {
+			return err
+		}
 		normalizeWorkerLifecycleForRead(&worker)
 		got = worker
 		return nil
@@ -356,9 +360,47 @@ func (s *JSONStore) ListTraceLanes() ([]TraceLane, error) {
 
 // SaveGateEvidence inserts or replaces one quality gate evidence record.
 func (s *JSONStore) SaveGateEvidence(evidence GateEvidence) error {
+	return s.withStateLock(func() error { return s.saveGateEvidence(evidence) })
+}
+
+// RecordGate commits the CLI result and any worker activity together.
+func (s *JSONStore) RecordGate(evidence GateEvidence) error {
 	return s.withStateLock(func() error {
-		return s.upsert("gate_evidence", evidence.ID, evidence)
+		if err := s.saveGateEvidence(evidence); err != nil || evidence.WorkerID == "" {
+			return err
+		}
+		worker, found, err := getRecord[Worker](s.tx, "worker", evidence.WorkerID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrWorkerNotFound, evidence.WorkerID)
+		}
+		worker.Events = append(worker.Events, Event{
+			At: evidence.CreatedAt, Type: "quality.gate", WorkerID: worker.ID, EvidenceID: evidence.ID,
+			Message: fmt.Sprintf("gate=%s exit=%d command=%s", evidence.GateID, evidence.ExitCode, evidence.Command),
+		})
+		// Activity alone moves neither UpdatedAt nor the worker's proof cutoff.
+		_, err = s.putRecord("worker", worker.ID, worker)
+		return err
 	})
+}
+
+// The immediate SQLite transaction serializes allocation across store handles.
+// Never trust a caller's sequence, including when replacing a record.
+func (s *JSONStore) saveGateEvidence(evidence GateEvidence) error {
+	last, _, err := getRecord[int64](s.tx, "gate_sequence", "singleton")
+	if err != nil {
+		return err
+	}
+	evidence.Sequence = last + 1
+	if evidence.Sequence <= 0 {
+		return errors.New("invalid gate evidence sequence")
+	}
+	if err := s.upsert("gate_sequence", "singleton", evidence.Sequence); err != nil {
+		return err
+	}
+	return s.upsert("gate_evidence", evidence.ID, evidence)
 }
 
 // ListGateEvidence returns quality gate evidence sorted by newest first.
@@ -1232,19 +1274,39 @@ func readState(q sqlExecutor) (state stateFile, err error) {
 }
 
 func (s *JSONStore) upsert(kind, id string, value any) error {
+	result, err := s.putRecord(kind, id, value)
+	if err != nil || kind != "worker" {
+		return err
+	}
+	// A changed worker cannot reuse any result already committed, even
+	// when another worker produced it and the clock has moved backwards.
+	changed, err := result.RowsAffected()
+	if err != nil || changed == 0 {
+		return err
+	}
+	last, found, err := getRecord[int64](s.tx, "gate_sequence", "singleton")
+	if err != nil || !found {
+		return err
+	}
+	_, err = s.putRecord("gate_cutoff", id, last)
+	return err
+}
+
+func (s *JSONStore) putRecord(kind, id string, value any) (sql.Result, error) {
 	if s.tx == nil {
-		return errors.New("write state outside SQLite transaction")
+		return nil, errors.New("write state outside SQLite transaction")
 	}
 	payload, err := json.Marshal(value)
 	if err != nil {
-		return fmt.Errorf("marshal %s %s: %w", kind, id, err)
+		return nil, fmt.Errorf("marshal %s %s: %w", kind, id, err)
 	}
-	if _, err := s.tx.Exec(`INSERT INTO records(kind,id,payload,updated_at) VALUES(?,?,?,?)
+	result, err := s.tx.Exec(`INSERT INTO records(kind,id,payload,updated_at) VALUES(?,?,?,?)
 		ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at
-		WHERE records.payload <> excluded.payload`, kind, id, payload, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		return fmt.Errorf("upsert SQLite %s %s: %w", kind, id, err)
+		WHERE records.payload <> excluded.payload`, kind, id, payload, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, fmt.Errorf("upsert SQLite %s %s: %w", kind, id, err)
 	}
-	return nil
+	return result, nil
 }
 
 func appendRecord(state *stateFile, kind string, payload []byte) error {

@@ -157,6 +157,47 @@ func TestJSONStoreRoundTrip(t *testing.T) {
 	}
 }
 
+func TestGateSequenceCommitsWithEvidenceAndWorkerActivity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	st := NewJSONStore(path)
+	w := Worker{ID: "w", Status: WorkerIdle, UpdatedAt: time.Unix(100, 0).UTC()}
+	if err := st.SaveWorker(w); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordGate(GateEvidence{ID: "orphan", WorkerID: "missing"}); !errors.Is(err, ErrWorkerNotFound) {
+		t.Fatalf("record with missing worker: %v", err)
+	}
+
+	const writers = 4
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Go(func() {
+			row := GateEvidence{ID: fmt.Sprintf("g-%d", i), GateID: "test", WorkerID: w.ID, Sequence: 99, CreatedAt: w.UpdatedAt}
+			if err := NewJSONStore(path).RecordGate(row); err != nil {
+				t.Errorf("record gate: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	rows, err := st.ListGateEvidence()
+	if err != nil || len(rows) != writers {
+		t.Fatalf("gate rows after rollback and concurrent writes = %v, %v", rows, err)
+	}
+	got, err := st.GetWorker(w.ID)
+	if err != nil || len(got.Events) != writers || got.GateCutoff != 0 || !got.UpdatedAt.Equal(w.UpdatedAt) {
+		t.Fatalf("worker after gate activity = %+v, %v", got, err)
+	}
+	order := make(map[string]int64)
+	for _, row := range rows {
+		order[row.ID] = row.Sequence
+	}
+	for i, event := range got.Events {
+		if order[event.EvidenceID] != int64(i+1) {
+			t.Fatalf("event %d = %+v, committed order %v", i, event, order)
+		}
+	}
+}
+
 func TestJSONStoreImportClaimsSkipsNewerLocal(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	s := NewJSONStore(path)

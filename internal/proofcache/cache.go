@@ -21,21 +21,21 @@ type Query struct {
 	RequirePassed bool
 }
 
-// EventOrder holds one-based positions in the worker log. Zero means
-// the corresponding edit or result has no recorded position.
+// EventOrder combines the shared ledger cutoff with worker log positions
+// for legacy evidence and results timestamped exactly at an edit.
 type EventOrder struct {
-	edit  int
-	gates map[string]int
+	cutoff int64
+	edit   int
+	gates  map[string]int
 }
 
 func (o EventOrder) followsEdit(id string) bool {
 	return o.edit > 0 && o.gates[id] > o.edit
 }
 
-// GateOrder keeps result order independent of the clock. Even a result
-// timestamped before the cutoff can supersede an earlier pass.
+// GateOrder captures the reporting worker's last work change.
 func GateOrder(worker store.Worker) EventOrder {
-	order := EventOrder{gates: make(map[string]int)}
+	order := EventOrder{cutoff: worker.GateCutoff, gates: make(map[string]int)}
 	for i, event := range worker.Events {
 		if event.Type != "quality.gate" {
 			if event.At.Equal(worker.UpdatedAt) {
@@ -51,59 +51,48 @@ func GateOrder(worker store.Worker) EventOrder {
 }
 
 func (q Query) latest(evidence []store.GateEvidence, gateID string) (*store.GateEvidence, error) {
-	var candidate, stalePass *store.GateEvidence
-	lastEvent := 0
+	var candidate, failure, legacy *store.GateEvidence
 	ambiguous := false
 	for i := range evidence {
 		row := &evidence[i]
 		if strings.TrimSpace(row.GateID) != gateID || row.Repo == "" || !SameCheckout(row.Repo, q.Repo) {
 			continue
 		}
-		// A pre-edit pass cannot satisfy the gate or mask a refresh. Keep
-		// failures in contention so a tied pass can never override one.
-		pos := q.Order.gates[row.ID]
-		if row.ExitCode == 0 && pos > 0 && pos < q.Order.edit {
-			if stalePass == nil || row.CreatedAt.After(stalePass.CreatedAt) {
-				stalePass = row
-			}
-			continue
+		if row.ExitCode != 0 && (failure == nil || row.CreatedAt.After(failure.CreatedAt)) {
+			failure = row
 		}
-		lastEvent = max(lastEvent, pos)
-		if candidate == nil || row.TakesPrecedenceOver(*candidate) {
+		if row.Sequence == 0 && (legacy == nil || row.CreatedAt.After(legacy.CreatedAt)) {
+			legacy = row
+		}
+		if candidate == nil || row.Sequence > candidate.Sequence {
 			candidate, ambiguous = row, false
 			continue
 		}
-		if candidate.ExitCode != 0 || !row.CreatedAt.Equal(candidate.CreatedAt) {
+		if row.Sequence < candidate.Sequence {
 			continue
 		}
-		// Ordering two passes requires both events, including at the cutoff.
-		prev := q.Order.gates[candidate.ID]
-		if pos == 0 || prev == 0 {
+		// Only a complete worker log can order multiple legacy results.
+		pos, prev := q.Order.gates[row.ID], q.Order.gates[candidate.ID]
+		if row.Sequence != 0 || pos == 0 || prev == 0 || pos == prev {
 			ambiguous = true
-		}
-		if pos > prev {
+		} else if pos > prev {
 			candidate = row
 		}
 	}
 	if candidate == nil {
-		if stalePass != nil {
-			return nil, fmt.Errorf("stale evidence: gate preceded the worker update")
-		}
 		return nil, fmt.Errorf("missing evidence")
 	}
-	if ambiguous {
-		return nil, fmt.Errorf("cannot order tied passes without worker event history")
+	// Only an unambiguously later pass with a strictly newer timestamp
+	// can supersede a failure.
+	if failure != nil && (ambiguous || !candidate.CreatedAt.After(failure.CreatedAt)) {
+		return failure, nil
 	}
-	// A timestamp-selected pass must also be the last recorded result
-	// when the worker log establishes an order for this gate and checkout.
+	if ambiguous || (candidate.Sequence > 0 && legacy != nil && !candidate.CreatedAt.After(legacy.CreatedAt)) {
+		return nil, fmt.Errorf("cannot order gate results without recording history")
+	}
 	pos := q.Order.gates[candidate.ID]
-	if candidate.ExitCode == 0 && pos > 0 && pos < lastEvent {
-		return nil, fmt.Errorf("stale evidence: worker recorded a later result for this gate")
-	}
-	// A rollback can make even a pre-edit pass look newer than the edit.
-	// An unlinked result must clear that timestamp as well.
-	if stalePass != nil && candidate.ExitCode == 0 && pos == 0 && !candidate.CreatedAt.After(stalePass.CreatedAt) {
-		return nil, fmt.Errorf("stale evidence: cannot place the gate after the worker update")
+	if (q.Order.cutoff > 0 && candidate.Sequence <= q.Order.cutoff) || (pos > 0 && pos < q.Order.edit) {
+		return nil, fmt.Errorf("stale evidence: gate preceded the worker update")
 	}
 	return candidate, nil
 }

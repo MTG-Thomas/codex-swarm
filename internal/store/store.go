@@ -74,6 +74,8 @@ type Worker struct {
 	CreatedAt        time.Time             `json:"created_at"`
 	UpdatedAt        time.Time             `json:"updated_at"`
 	Events           []Event               `json:"events,omitempty"`
+	// GetWorker loads this local proof boundary separately from the public worker record.
+	GateCutoff int64 `json:"-"`
 }
 
 // LastActivity includes gate records for cleanup without moving the proof
@@ -424,6 +426,7 @@ type TraceLane struct {
 // GateEvidence records proof that a named repo quality gate was evaluated.
 type GateEvidence struct {
 	ID        string    `json:"id"`
+	Sequence  int64     `json:"sequence,omitempty"`
 	GateID    string    `json:"gate_id"`
 	WorkerID  string    `json:"worker_id,omitempty"`
 	Repo      string    `json:"repo,omitempty"`

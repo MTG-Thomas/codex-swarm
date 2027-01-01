@@ -183,8 +183,16 @@ func TestLookupOrdersLaterPassesByWorkerEvents(t *testing.T) {
 		}
 		refresh := latest
 		refresh.ID, refresh.CreatedAt = "fresh", at.Add(time.Second)
+		if _, err := Lookup(append(rows, refresh), q); err == nil {
+			t.Fatal("used wall time alone to infer missing legacy order")
+		}
+		refresh.Sequence = 1
 		if _, err := Lookup(append(rows, refresh), q); err != nil {
 			t.Fatalf("older ambiguous passes blocked a newer result: %v", err)
+		}
+		refresh.CreatedAt = at
+		if _, err := Lookup(append(rows, refresh), q); err == nil {
+			t.Fatal("accepted a tie with unsequenced evidence")
 		}
 	}
 }

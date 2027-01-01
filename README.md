@@ -526,11 +526,13 @@ Recording a gate does not run the command for you. With `--worker`, each
 and when janitor checks workers and claims. The worker's `updated_at` still
 reflects the last work change.
 
-You can record the required gates in sequence for `cs issue report`. A worker
-edit invalidates earlier results. A pass also expires when the same worker
-records another result for that gate in the same checkout, even if the clock
-moves backwards. At the same timestamp, a failure wins over a pass. If the
-order is unclear, rerun the gate and record a fresh result.
+You can record the required gates in sequence for `cs issue report`. Workers
+sharing a checkout use the last result recorded for each gate, including
+results recorded without `--worker`. The ledger preserves recording order
+even if the clock moves backwards. A worker edit invalidates earlier results
+for that worker. A pass must also be timestamped strictly after any failure.
+If older evidence lacks enough history to establish order, rerun the gate
+and record a fresh result.
 
 Record each result against the same Git HEAD and worktree contents. The CLI
 hashes tracked and non-ignored untracked files at recording and reporting time.

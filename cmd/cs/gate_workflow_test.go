@@ -6,12 +6,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/MTG-Thomas/codex-swarm/internal/proofcache"
 	"github.com/MTG-Thomas/codex-swarm/internal/repohints"
+	"github.com/MTG-Thomas/codex-swarm/internal/store"
 )
 
 // Use the repository's hints and ignore rules with a small Go module so the
@@ -127,5 +129,110 @@ func TestOtherProjectsIncludeUnignoredBuildOutputs(t *testing.T) {
 		if digest() == before {
 			t.Fatalf("ignored %s without a repository ignore rule", name)
 		}
+	}
+}
+
+func TestIssueReportSharesGateOrderAcrossWorkers(t *testing.T) {
+	for _, mode := range []string{"worker", "checkout", "without event"} {
+		t.Run(mode, func(t *testing.T) {
+			repo := initCLITestRepo(t)
+			gh := installFakeGH(t, fakeGHState{})
+			state := filepath.Join(t.TempDir(), "state.db")
+			st := store.NewJSONStore(state)
+			start := time.Unix(100, 0).UTC()
+			now := start
+			issue := "owner/repo#42"
+			saveIssueReportWorker(t, state, issue, repo, start)
+			producer := mustGetWorker(t, state, "w-report")
+			producer.ID = "w-producer"
+			if err := st.SaveWorker(producer); err != nil {
+				t.Fatal(err)
+			}
+			c := cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+			record := func(offset time.Duration, code string) {
+				t.Helper()
+				now = start.Add(offset)
+				args := []string{"gate", "record", "--state", state, "--repo", repo, "--gate", "vet", "--command", "go vet ./...", "--exit-code", code}
+				if mode != "checkout" {
+					args = append(args, "--worker", producer.ID)
+				}
+				if err := c.run(args); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reports := 0
+			check := func(want bool) {
+				t.Helper()
+				rows, err := st.ListGateEvidence()
+				if err != nil {
+					t.Fatal(err)
+				}
+				head, tree, err := proofcache.Source(t.Context(), repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, id := range []string{producer.ID, "w-report"} {
+					w := mustGetWorker(t, state, id)
+					q := proofcache.Query{Repo: repo, GateID: "vet", Head: head, TreeHash: tree, NotBefore: w.UpdatedAt, Order: proofcache.GateOrder(w), RequirePassed: true}
+					for range 2 {
+						if _, err := proofcache.Lookup(rows, q); (err == nil) != want {
+							t.Errorf("worker %s, first row %q, want accepted=%v, got %v", id, rows[0].ID, want, err)
+						}
+						slices.Reverse(rows)
+					}
+					err := c.run([]string{"issue", "report", "--state", state, "--worker", id, "--issue", issue, "--gate", "vet"})
+					if (err == nil) != want {
+						t.Errorf("worker %s, want report=%v, got %v", id, want, err)
+					}
+					if want {
+						reports++
+					}
+				}
+				if got := readFakeGHState(t, gh); len(got.Comments) != reports || len(got.Calls) != reports {
+					t.Errorf("fake GitHub comments = %d, want %d", len(got.Comments), reports)
+				}
+			}
+			record(2, "0")
+			check(true)
+			if mode == "without event" {
+				// Model a save interrupted before the producer's audit event.
+				rows, err := st.ListGateEvidence()
+				if err != nil {
+					t.Fatal(err)
+				}
+				failed := rows[0]
+				failed.ID, failed.ExitCode, failed.CreatedAt = "interrupted", 1, start.Add(time.Nanosecond)
+				if err := st.SaveGateEvidence(failed); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				record(1, "1")
+			}
+			check(false)
+			record(3, "0")
+			check(true)
+			path := filepath.Join(repo, "changed.go")
+			if err := os.WriteFile(path, []byte("package changed\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			record(2, "0")
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			check(false)
+			record(4, "0")
+			check(true)
+			// The reporter edits its own work after the producer's pass,
+			// with the clock back at the original update time.
+			now = start
+			if err := c.run([]string{"report", "--state", state, "--note", "revised", "w-report", "done"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.run([]string{"issue", "report", "--state", state, "--worker", "w-report", "--issue", issue, "--gate", "vet"}); err == nil || !strings.Contains(err.Error(), "stale evidence") {
+				t.Fatalf("report after edit reused shared proof: %v", err)
+			}
+			record(5, "0")
+			check(true)
+		})
 	}
 }
