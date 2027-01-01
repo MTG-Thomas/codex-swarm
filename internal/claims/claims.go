@@ -78,6 +78,13 @@ func WorkerMatchesRepo(worker store.Worker, repo string) bool {
 	return workerRepo != "" && claimRepo != "" && sameRepoPath(workerRepo, claimRepo)
 }
 
+// RelevantToWorker matches ownership or shared context, regardless of claim status.
+// Imported worker IDs can collide with local IDs.
+func RelevantToWorker(claim store.Claim, worker store.Worker) bool {
+	owned := worker.ID != "" && claim.WorkerID == worker.ID && !IsExternalWorker(claim)
+	return owned || sameIssue(claim.Issue, worker.Issue) || WorkerMatchesRepo(worker, claim.Repo)
+}
+
 func MarkExternalWorker(claim store.Claim) store.Claim {
 	return MarkExternalWorkerWithSource(claim, "external")
 }
