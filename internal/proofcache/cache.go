@@ -3,6 +3,7 @@ package proofcache
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,28 +19,32 @@ type Query struct {
 	TreeHash  string
 	NotBefore time.Time
 
-	// The worker event log orders passes that share a timestamp.
+	// Positive positions order gates after the edit. Zero means no proof
+	// of order, distinct from a gate known to precede the edit.
 	AfterUpdate   map[string]int
 	RequirePassed bool
 }
 
-// GateOrder includes later proofs and, at the update timestamp itself,
-// only proofs that follow a recorded worker edit.
+const beforeUpdate = -1
+
+// GateOrder uses the last recorded edit as a boundary even if the clock
+// moved backwards between the gate and the edit.
 func GateOrder(worker store.Worker) map[string]int {
+	edit := -1
+	for i, event := range slices.Backward(worker.Events) {
+		if event.Type != "quality.gate" && event.At.Equal(worker.UpdatedAt) {
+			edit = i
+			break
+		}
+	}
 	order := make(map[string]int)
-	sawUpdate := false
 	for i, event := range worker.Events {
-		if event.Type != "quality.gate" {
-			if event.At.Equal(worker.UpdatedAt) {
-				clear(order)
-				sawUpdate = true
-			}
+		if event.Type != "quality.gate" || event.WorkerID != worker.ID || event.EvidenceID == "" {
 			continue
 		}
-		if event.WorkerID != worker.ID || event.EvidenceID == "" {
-			continue
-		}
-		if event.At.After(worker.UpdatedAt) || (sawUpdate && event.At.Equal(worker.UpdatedAt)) {
+		if i < edit {
+			order[event.EvidenceID] = beforeUpdate
+		} else if event.At.After(worker.UpdatedAt) || (edit >= 0 && event.At.Equal(worker.UpdatedAt)) {
 			order[event.EvidenceID] = i + 1
 		}
 	}
@@ -47,11 +52,19 @@ func GateOrder(worker store.Worker) map[string]int {
 }
 
 func (q Query) latest(evidence []store.GateEvidence, gateID string) (*store.GateEvidence, error) {
-	var candidate *store.GateEvidence
+	var candidate, stalePass *store.GateEvidence
 	ambiguous := false
 	for i := range evidence {
 		row := &evidence[i]
 		if strings.TrimSpace(row.GateID) != gateID || row.Repo == "" || !SameCheckout(row.Repo, q.Repo) {
+			continue
+		}
+		// A pre-edit pass cannot satisfy the gate or mask a refresh. Keep
+		// failures in contention so a tied pass can never override one.
+		if row.ExitCode == 0 && q.AfterUpdate[row.ID] == beforeUpdate {
+			if stalePass == nil || row.CreatedAt.After(stalePass.CreatedAt) {
+				stalePass = row
+			}
 			continue
 		}
 		if candidate == nil || row.TakesPrecedenceOver(*candidate) {
@@ -61,10 +74,9 @@ func (q Query) latest(evidence []store.GateEvidence, gateID string) (*store.Gate
 		if candidate.ExitCode != 0 || !row.CreatedAt.Equal(candidate.CreatedAt) {
 			continue
 		}
-		// A failure always wins a tie. For two passes later than the cutoff,
-		// neither the ledger order nor a lone event proves which came last.
+		// Ordering two passes requires both events, including at the cutoff.
 		pos, prev := q.AfterUpdate[row.ID], q.AfterUpdate[candidate.ID]
-		if row.CreatedAt.After(q.NotBefore) && (pos == 0 || prev == 0) {
+		if pos == 0 || prev == 0 {
 			ambiguous = true
 		}
 		if pos > prev {
@@ -72,10 +84,18 @@ func (q Query) latest(evidence []store.GateEvidence, gateID string) (*store.Gate
 		}
 	}
 	if candidate == nil {
+		if stalePass != nil {
+			return nil, fmt.Errorf("stale evidence: gate preceded the worker update")
+		}
 		return nil, fmt.Errorf("missing evidence")
 	}
 	if ambiguous {
 		return nil, fmt.Errorf("cannot order tied passes without worker event history")
+	}
+	// A rollback can make even a pre-edit pass look newer than the edit.
+	// An unlinked result must clear that timestamp as well.
+	if stalePass != nil && candidate.ExitCode == 0 && q.AfterUpdate[candidate.ID] == 0 && !candidate.CreatedAt.After(stalePass.CreatedAt) {
+		return nil, fmt.Errorf("stale evidence: cannot place the gate after the worker update")
 	}
 	return candidate, nil
 }

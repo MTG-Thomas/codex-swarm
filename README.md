@@ -520,17 +520,20 @@ Recording a gate does not run the command for you. With `--worker`, each
 `quality.gate` event counts as recent activity when `cs status` filters workers
 and when janitor checks workers and claims. The worker's `updated_at` still
 reflects the last work change.
+
 You can record the required gates in sequence for `cs issue report`. A worker
-edit invalidates earlier results. At the same timestamp, a failure wins over
-a pass, and a pass must follow the worker edit in the event log. The event
-log also orders simultaneous passes. If the order is unknown, record a fresh
-result after rerunning the gate.
+edit invalidates earlier results. The worker event log identifies passes
+recorded before an edit even if the clock moved backwards. At the same
+timestamp, a failure wins over a pass. If the log cannot establish which
+pass came last or whether it followed the edit, rerun the gate and record
+a fresh result.
 
 Record each result against the same Git HEAD and worktree contents. The CLI
 hashes tracked and non-ignored untracked files at recording and reporting time.
 Staging unchanged files or deletions preserves the digest. Keep build outputs
 outside that set. This repository ignores the `cs` and `csd` binaries at its
-root. Other projects use their own Git ignore rules.
+root. Source files in directories with those names still count. Other
+projects use their own Git ignore rules.
 
 Older proofs without a hash and proofs from unverifiable trees (including
 symlink entries or submodules) remain in history but cannot satisfy a gate.

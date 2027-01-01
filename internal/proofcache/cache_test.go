@@ -1,6 +1,7 @@
 package proofcache
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +66,50 @@ func TestLookupNeedsEventOrderAtWorkerUpdate(t *testing.T) {
 		if _, err := Lookup(rows, q); err == nil {
 			t.Fatal("a worker event allowed a pass to override a tied failure")
 		}
+	}
+}
+
+func TestLookupSeparatesPreEditPassesFromMissingHistory(t *testing.T) {
+	at := time.Unix(100, 0)
+	later := at.Add(time.Nanosecond)
+	worker := store.Worker{ID: "w", UpdatedAt: at, Events: []store.Event{
+		{At: later, Type: "quality.gate", WorkerID: "w", EvidenceID: "before"},
+		{At: at, Type: "quality.gate", WorkerID: "w", EvidenceID: "tied"},
+		{At: at, Type: "reported"},
+		{At: at, Type: "quality.gate", WorkerID: "w", EvidenceID: "after"},
+	}}
+	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", NotBefore: at, AfterUpdate: GateOrder(worker), RequirePassed: true}
+	pass := func(id, owner string, when time.Time) store.GateEvidence {
+		return store.GateEvidence{ID: id, WorkerID: owner, Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: q.TreeHash, CreatedAt: when}
+	}
+	before, tied, after := pass("before", "w", later), pass("tied", "w", at), pass("after", "w", at)
+	unlinked := pass("unlinked", "", at)
+	unlinked.TreeHash = "other"
+	failed := tied
+	failed.ExitCode = 1
+	for _, tc := range []struct {
+		name   string
+		rows   []store.GateEvidence
+		wantID string
+	}{
+		{"unknown at cutoff", []store.GateEvidence{after, unlinked}, ""},
+		{"pre-edit despite rollback", []store.GateEvidence{before}, ""},
+		{"unknown during rollback", []store.GateEvidence{before, pass("unknown", "", later)}, ""},
+		{"ordered refresh", []store.GateEvidence{tied, after}, after.ID},
+		{"refresh after rollback", []store.GateEvidence{before, after}, after.ID},
+		{"failure wins", []store.GateEvidence{failed, after}, ""},
+		{"checkout pass", []store.GateEvidence{pass("checkout", "", later)}, "checkout"},
+		{"other worker pass", []store.GateEvidence{pass("other", "w2", later)}, "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 2 {
+				got, err := Lookup(tc.rows, q)
+				if got.ID != tc.wantID || (err == nil) != (tc.wantID != "") {
+					t.Fatalf("Lookup(%v) = %q, %v, want %q", tc.rows, got.ID, err, tc.wantID)
+				}
+				slices.Reverse(tc.rows)
+			}
+		})
 	}
 }
 

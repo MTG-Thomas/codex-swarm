@@ -81,6 +81,25 @@ func TestIssueReportWithConfiguredBuildOutputs(t *testing.T) {
 	if err := c.run(report); err != nil {
 		t.Fatalf("report with both binaries present: %v", err)
 	}
+	for _, name := range []string{"cs", "csd"} {
+		if runtime.GOOS != "windows" {
+			if err := os.Remove(filepath.Join(repo, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(name+"/broken.go", []byte("package broken\nvar _ = missingSymbol\n"))
+		cmd := exec.CommandContext(t.Context(), "go", "test", "./...")
+		cmd.Dir = repo
+		if output, err := cmd.CombinedOutput(); err == nil || !bytes.Contains(output, []byte("undefined: missingSymbol")) {
+			t.Fatalf("expected broken source in %s/ to fail go test: %v\n%s", name, err, output)
+		}
+		if err := c.run(report); err == nil || !strings.Contains(err.Error(), "worktree mismatch") {
+			t.Errorf("report with source under %s/ = %v", name, err)
+		}
+		if err := os.Remove(filepath.Join(repo, name, "broken.go")); err != nil {
+			t.Fatal(err)
+		}
+	}
 	write("cmd/cs/extra.go", []byte("package main\n"))
 	if err := c.run(report); err == nil || !strings.Contains(err.Error(), "worktree mismatch") {
 		t.Fatalf("report after untracked source change = %v", err)
