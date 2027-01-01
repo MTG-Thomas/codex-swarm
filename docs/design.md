@@ -191,6 +191,10 @@ of 1,000 so a loopback producer cannot grow staging without bound.
 Worker snapshots are deterministic handoff artifacts. Transcripts expose the
 durable event timeline. Work packets combine worker identity, repository,
 worktree, issue, claims, recent events, report, and next action for resumption.
+They include open claims owned by the local worker or linked by repository
+path or an explicit, case-insensitive issue reference. Work packets compare
+stored paths without resolving them against the caller's working directory.
+An external worker ID alone cannot establish local ownership.
 
 State schema changes should remain narrow. Add a table or index when a proven
 query, transaction, retention, or migration boundary needs it—not to mirror

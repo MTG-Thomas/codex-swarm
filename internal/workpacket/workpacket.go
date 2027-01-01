@@ -56,10 +56,8 @@ func Build(input Input) Packet {
 	relevantClaims := []store.Claim(nil)
 	now := input.Now.UTC()
 	for _, claim := range input.Claims {
-		if claim.Repo == worker.ProjectRoot || claim.Issue == worker.Issue || claim.WorkerID == worker.ID {
-			if claims.IsOpen(claim, now) {
-				relevantClaims = append(relevantClaims, claim)
-			}
+		if claims.IsOpen(claim, now) && claims.RelevantToWorker(claim, worker) {
+			relevantClaims = append(relevantClaims, claim)
 		}
 	}
 	return Packet{

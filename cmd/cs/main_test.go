@@ -22,6 +22,7 @@ import (
 	"github.com/MTG-Thomas/codex-swarm/internal/protocol"
 	"github.com/MTG-Thomas/codex-swarm/internal/remoteworkspace"
 	"github.com/MTG-Thomas/codex-swarm/internal/store"
+	"github.com/MTG-Thomas/codex-swarm/internal/workpacket"
 )
 
 func TestMain(m *testing.M) {
@@ -2137,6 +2138,42 @@ func TestCLITranscriptWorkpacketAndWorkerCheck(t *testing.T) {
 	for _, want := range []string{"worker=w-context ok=false", "ok\trepo_match", "ok\tissue_match", "warning\tactive_claim_warning\tclaim=c-other"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("worker check output missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestCLIWorkpacketClaimPathsIgnoreWorkingDirectory(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.db")
+	st := store.NewJSONStore(state)
+	worker := store.Worker{
+		ID: "reviewer", Issue: "demo/project#17", ProjectRoot: t.TempDir(), Worktree: t.TempDir(),
+	}
+	if err := st.SaveWorker(worker); err != nil {
+		t.Fatal(err)
+	}
+	for _, claim := range []store.Claim{
+		{ID: "peer", WorkerID: "author", Repo: worker.ProjectRoot + string(filepath.Separator) + ".", Status: store.ClaimActive},
+		{ID: "other-checkout", WorkerID: "other", Repo: worker.Worktree, Status: store.ClaimActive},
+		{ID: "imported", WorkerID: "remote", ExternalWorker: true, Repo: ".", Issue: "demo/project#18", Status: store.ClaimBlocked},
+	} {
+		if err := st.SaveClaim(claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, cwd := range []string{worker.Worktree, worker.ProjectRoot} {
+		t.Chdir(cwd)
+		var out bytes.Buffer
+		c := cli{out: &out, err: &bytes.Buffer{}, now: time.Now}
+		if err := c.run([]string{"workpacket", "--state", state, "--worker", worker.ID, "--json"}); err != nil {
+			t.Fatal(err)
+		}
+		var packet workpacket.Packet
+		if err := json.Unmarshal(out.Bytes(), &packet); err != nil {
+			t.Fatal(err)
+		}
+		if len(packet.Claims) != 1 || packet.Claims[0].ID != "peer" {
+			t.Errorf("from %s got claims %v, want only peer", cwd, packet.Claims)
 		}
 	}
 }
