@@ -59,7 +59,7 @@ func TestLookupNeedsEventOrderAtWorkerUpdate(t *testing.T) {
 	if _, err := Lookup([]store.GateEvidence{pass}, q); err == nil {
 		t.Fatal("accepted a tied pass without an ordered worker event")
 	}
-	q.AfterUpdate = map[string]int{pass.ID: 2}
+	q.Order = EventOrder{edit: 1, gates: map[string]int{pass.ID: 2}}
 	fail := pass
 	fail.ID, fail.ExitCode = "failed", 1
 	for _, rows := range [][]store.GateEvidence{{pass, fail}, {fail, pass}} {
@@ -78,7 +78,7 @@ func TestLookupSeparatesPreEditPassesFromMissingHistory(t *testing.T) {
 		{At: at, Type: "reported"},
 		{At: at, Type: "quality.gate", WorkerID: "w", EvidenceID: "after"},
 	}}
-	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", NotBefore: at, AfterUpdate: GateOrder(worker), RequirePassed: true}
+	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", NotBefore: at, Order: GateOrder(worker), RequirePassed: true}
 	pass := func(id, owner string, when time.Time) store.GateEvidence {
 		return store.GateEvidence{ID: id, WorkerID: owner, Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: q.TreeHash, CreatedAt: when}
 	}
@@ -113,6 +113,43 @@ func TestLookupSeparatesPreEditPassesFromMissingHistory(t *testing.T) {
 	}
 }
 
+func TestLookupRejectsPassSupersededDuringClockRollback(t *testing.T) {
+	edit := time.Unix(100, 0)
+	at := edit.Add(2 * time.Nanosecond)
+	pass := store.GateEvidence{ID: "pass", WorkerID: "w", Repo: "/repo", GateID: "test", Commit: "abc", TreeHash: "original", CreatedAt: at}
+	for _, tc := range []struct {
+		name string
+		when time.Time
+		exit int
+		tree string
+	}{
+		{"later failure", at.Add(-time.Nanosecond), 1, pass.TreeHash},
+		{"source reverted", at.Add(-time.Nanosecond), 0, "changed"},
+		{"failure at cutoff", edit, 1, pass.TreeHash},
+		{"failure before cutoff", edit.Add(-time.Nanosecond), 1, pass.TreeHash},
+		{"pass before cutoff", edit.Add(-time.Nanosecond), 0, pass.TreeHash},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := pass
+			next.ID, next.CreatedAt, next.ExitCode, next.TreeHash = "next", tc.when, tc.exit, tc.tree
+			history := []store.Event{
+				{Type: "reported", At: edit},
+				{Type: "quality.gate", WorkerID: pass.WorkerID, EvidenceID: pass.ID, At: pass.CreatedAt},
+				{Type: "quality.gate", WorkerID: next.WorkerID, EvidenceID: next.ID, At: next.CreatedAt},
+			}
+			q := Query{Repo: pass.Repo, GateID: pass.GateID, Head: pass.Commit, TreeHash: pass.TreeHash, NotBefore: edit, RequirePassed: true}
+			for _, events := range [][]store.Event{history, history[1:]} {
+				q.Order = GateOrder(store.Worker{ID: pass.WorkerID, UpdatedAt: edit, Events: events})
+				for _, rows := range [][]store.GateEvidence{{pass, next}, {next, pass}} {
+					if got, err := Lookup(rows, q); err == nil {
+						t.Errorf("reused %q with %d events and %q first in ledger", got.ID, len(events), rows[0].ID)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestLookupOrdersLaterPassesByWorkerEvents(t *testing.T) {
 	at := time.Unix(100, 0)
 	worker := store.Worker{ID: "w", UpdatedAt: at.Add(-time.Hour), Events: []store.Event{
@@ -124,7 +161,7 @@ func TestLookupOrdersLaterPassesByWorkerEvents(t *testing.T) {
 	latest := old
 	latest.ID, latest.TreeHash = "a", "new"
 	for _, rows := range [][]store.GateEvidence{{old, latest}, {latest, old}} {
-		q.AfterUpdate = GateOrder(worker)
+		q.Order = GateOrder(worker)
 		if got, err := Lookup(rows, q); err != nil || got.ID != latest.ID {
 			t.Fatalf("got %q, %v, want latest event %q", got.ID, err, latest.ID)
 		}
@@ -134,7 +171,7 @@ func TestLookupOrdersLaterPassesByWorkerEvents(t *testing.T) {
 		}
 		q.TreeHash = latest.TreeHash
 		for _, order := range []map[string]int{nil, {old.ID: 1}, {latest.ID: 2}} {
-			q.AfterUpdate = order
+			q.Order = EventOrder{gates: order}
 			if _, err := Lookup(rows, q); err == nil {
 				t.Fatalf("accepted tied passes with incomplete history %v", order)
 			}

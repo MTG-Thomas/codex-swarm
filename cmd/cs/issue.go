@@ -236,7 +236,7 @@ func requireFreshGateEvidence(st *store.JSONStore, worker store.Worker, required
 			Head:          head,
 			TreeHash:      digest,
 			NotBefore:     worker.UpdatedAt,
-			AfterUpdate:   order,
+			Order:         order,
 			RequirePassed: true,
 		})
 		if err != nil {

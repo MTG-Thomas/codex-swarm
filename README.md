@@ -527,11 +527,10 @@ and when janitor checks workers and claims. The worker's `updated_at` still
 reflects the last work change.
 
 You can record the required gates in sequence for `cs issue report`. A worker
-edit invalidates earlier results. The worker event log identifies passes
-recorded before an edit even if the clock moved backwards. At the same
-timestamp, a failure wins over a pass. If the log cannot establish which
-pass came last or whether it followed the edit, rerun the gate and record
-a fresh result.
+edit invalidates earlier results. A pass also expires when the same worker
+records another result for that gate in the same checkout, even if the clock
+moves backwards. At the same timestamp, a failure wins over a pass. If the
+order is unclear, rerun the gate and record a fresh result.
 
 Record each result against the same Git HEAD and worktree contents. The CLI
 hashes tracked and non-ignored untracked files at recording and reporting time.
