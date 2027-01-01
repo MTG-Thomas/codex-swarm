@@ -68,6 +68,45 @@ func TestLookupNeedsEventOrderAtWorkerUpdate(t *testing.T) {
 	}
 }
 
+func TestLookupOrdersLaterPassesByWorkerEvents(t *testing.T) {
+	at := time.Unix(100, 0)
+	worker := store.Worker{ID: "w", UpdatedAt: at.Add(-time.Hour), Events: []store.Event{
+		{At: at, Type: "quality.gate", WorkerID: "w", EvidenceID: "z"},
+		{At: at, Type: "quality.gate", WorkerID: "w", EvidenceID: "a"},
+	}}
+	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "new", NotBefore: worker.UpdatedAt, RequirePassed: true}
+	old := store.GateEvidence{ID: "z", WorkerID: "w", Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: "old", CreatedAt: at}
+	latest := old
+	latest.ID, latest.TreeHash = "a", "new"
+	for _, rows := range [][]store.GateEvidence{{old, latest}, {latest, old}} {
+		q.AfterUpdate = GateOrder(worker)
+		if got, err := Lookup(rows, q); err != nil || got.ID != latest.ID {
+			t.Fatalf("got %q, %v, want latest event %q", got.ID, err, latest.ID)
+		}
+		q.TreeHash = old.TreeHash
+		if _, err := Lookup(rows, q); err == nil {
+			t.Fatal("accepted the earlier matching pass after the source reverted")
+		}
+		q.TreeHash = latest.TreeHash
+		for _, order := range []map[string]int{nil, {old.ID: 1}, {latest.ID: 2}} {
+			q.AfterUpdate = order
+			if _, err := Lookup(rows, q); err == nil {
+				t.Fatalf("accepted tied passes with incomplete history %v", order)
+			}
+		}
+		failure := latest
+		failure.ID, failure.ExitCode = "failed", 1
+		if _, err := Lookup(append(rows, failure), q); err == nil || !strings.Contains(err.Error(), "failed with exit code 1") {
+			t.Fatalf("tied failure lost precedence: %v", err)
+		}
+		refresh := latest
+		refresh.ID, refresh.CreatedAt = "fresh", at.Add(time.Second)
+		if _, err := Lookup(append(rows, refresh), q); err != nil {
+			t.Fatalf("older ambiguous passes blocked a newer result: %v", err)
+		}
+	}
+}
+
 func TestLookupRejectsUnidentifiedOrDifferentSource(t *testing.T) {
 	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", RequirePassed: true}
 	for _, row := range []store.GateEvidence{

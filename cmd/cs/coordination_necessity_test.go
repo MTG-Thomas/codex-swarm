@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/MTG-Thomas/codex-swarm/internal/daemon"
 	"github.com/MTG-Thomas/codex-swarm/internal/store"
 )
 
@@ -88,6 +90,44 @@ func TestCLIStatusDefaultsToRecentAndWorkingWorkers(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "w-old-idle") {
 		t.Fatalf("status --all omitted old worker:\n%s", out.String())
+	}
+}
+
+func TestCLIStatusCountsGateActivityWithoutChangingUpdateTime(t *testing.T) {
+	at := time.Date(2026, 7, 21, 18, 0, 0, 0, time.UTC)
+	old := at.Add(-25 * time.Hour)
+	state := filepath.Join(t.TempDir(), "state.db")
+	st := store.NewJSONStore(state)
+	if err := st.SaveWorker(store.Worker{ID: "w", ProjectRoot: initCLITestRepo(t), Status: store.WorkerIdle, CreatedAt: old, UpdatedAt: old}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	now := at
+	c := cli{out: &out, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+	if err := c.run([]string{"gate", "record", "--state", state, "--worker", "w", "--gate", "test", "--command", "go test ./..."}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(daemon.NewServer(state, st).Handler())
+	defer server.Close()
+	t.Setenv("CODEX_SWARM_DAEMON_URL", "")
+	for _, endpoint := range []string{"", server.URL} {
+		for _, age := range []time.Duration{0, 24 * time.Hour, 24*time.Hour + time.Nanosecond} {
+			now = at.Add(age)
+			out.Reset()
+			if err := c.run([]string{"status", "--state", state, "--daemon", endpoint, "--json"}); err != nil {
+				t.Fatal(err)
+			}
+			var view workerStatusView
+			if err := json.Unmarshal(out.Bytes(), &view); err != nil {
+				t.Fatal(err)
+			}
+			if view.Shown != len(view.Workers) || (view.Shown == 1) != (age <= 24*time.Hour) || view.Total != 1 {
+				t.Fatalf("daemon=%q age=%v: %s", endpoint, age, out.String())
+			}
+			if strings.Contains(out.String(), "recent_gate") || (view.Shown == 1 && !view.Workers[0].UpdatedAt.Equal(old)) {
+				t.Fatalf("filter changed public worker data: %s", out.String())
+			}
+		}
 	}
 }
 

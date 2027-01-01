@@ -18,34 +18,66 @@ type Query struct {
 	TreeHash  string
 	NotBefore time.Time
 
-	// At the cutoff only the worker event log can establish a later pass.
+	// The worker event log orders passes that share a timestamp.
 	AfterUpdate   map[string]int
 	RequirePassed bool
 }
 
-// GateOrder returns the event order of proofs recorded after the last
-// non-gate update at the same timestamp. Missing history proves no order.
+// GateOrder includes later proofs and, at the update timestamp itself,
+// only proofs that follow a recorded worker edit.
 func GateOrder(worker store.Worker) map[string]int {
-	var order map[string]int
+	order := make(map[string]int)
+	sawUpdate := false
 	for i, event := range worker.Events {
-		if !event.At.Equal(worker.UpdatedAt) {
+		if event.Type != "quality.gate" {
+			if event.At.Equal(worker.UpdatedAt) {
+				clear(order)
+				sawUpdate = true
+			}
 			continue
 		}
-		if event.Type != "quality.gate" {
-			order = make(map[string]int)
-		} else if order != nil && event.WorkerID == worker.ID && event.EvidenceID != "" {
+		if event.WorkerID != worker.ID || event.EvidenceID == "" {
+			continue
+		}
+		if event.At.After(worker.UpdatedAt) || (sawUpdate && event.At.Equal(worker.UpdatedAt)) {
 			order[event.EvidenceID] = i + 1
 		}
 	}
 	return order
 }
 
-func (q Query) prefer(row, current store.GateEvidence) bool {
-	// A refresh can follow a worker edit within the same clock tick.
-	if row.ExitCode == 0 && current.ExitCode == 0 && row.CreatedAt.Equal(current.CreatedAt) {
-		return q.AfterUpdate[row.ID] > q.AfterUpdate[current.ID]
+func (q Query) latest(evidence []store.GateEvidence, gateID string) (*store.GateEvidence, error) {
+	var candidate *store.GateEvidence
+	ambiguous := false
+	for i := range evidence {
+		row := &evidence[i]
+		if strings.TrimSpace(row.GateID) != gateID || row.Repo == "" || !SameCheckout(row.Repo, q.Repo) {
+			continue
+		}
+		if candidate == nil || row.TakesPrecedenceOver(*candidate) {
+			candidate, ambiguous = row, false
+			continue
+		}
+		if candidate.ExitCode != 0 || !row.CreatedAt.Equal(candidate.CreatedAt) {
+			continue
+		}
+		// A failure always wins a tie. For two passes later than the cutoff,
+		// neither the ledger order nor a lone event proves which came last.
+		pos, prev := q.AfterUpdate[row.ID], q.AfterUpdate[candidate.ID]
+		if row.CreatedAt.After(q.NotBefore) && (pos == 0 || prev == 0) {
+			ambiguous = true
+		}
+		if pos > prev {
+			candidate = row
+		}
 	}
-	return row.TakesPrecedenceOver(current)
+	if candidate == nil {
+		return nil, fmt.Errorf("missing evidence")
+	}
+	if ambiguous {
+		return nil, fmt.Errorf("cannot order tied passes without worker event history")
+	}
+	return candidate, nil
 }
 
 // Lookup returns the newest reusable proof for the requested gate.
@@ -54,18 +86,9 @@ func Lookup(evidence []store.GateEvidence, query Query) (store.GateEvidence, err
 	if gateID == "" {
 		return store.GateEvidence{}, fmt.Errorf("gate id is required")
 	}
-	var candidate *store.GateEvidence
-	for i := range evidence {
-		row := &evidence[i]
-		if strings.TrimSpace(row.GateID) != gateID || row.Repo == "" || !SameCheckout(row.Repo, query.Repo) {
-			continue
-		}
-		if candidate == nil || query.prefer(*row, *candidate) {
-			candidate = row
-		}
-	}
-	if candidate == nil {
-		return store.GateEvidence{}, fmt.Errorf("missing evidence")
+	candidate, err := query.latest(evidence, gateID)
+	if err != nil {
+		return store.GateEvidence{}, err
 	}
 	if command := strings.TrimSpace(query.Command); command != "" && strings.TrimSpace(candidate.Command) != command {
 		return store.GateEvidence{}, fmt.Errorf("command mismatch: cached %q does not match required %q", strings.TrimSpace(candidate.Command), command)

@@ -32,7 +32,7 @@ func (c cli) statusWorkers(args []string) error {
 	issues := fs.Bool("issues", false, "print compact issue and worker operations dashboard")
 	detail := fs.Bool("detail", false, "include lower-priority dashboard rows")
 	all := fs.Bool("all", false, "show complete worker history")
-	since := fs.Duration("since", 24*time.Hour, "include recently updated workers")
+	since := fs.Duration("since", 24*time.Hour, "include workers with recent updates or gate activity")
 	repo := fs.String("repo", "", "filter by repository root")
 	statusFilter := fs.String("status", "", "comma-separated display statuses")
 	limit := fs.Int("limit", 50, "maximum worker rows, zero for unlimited")
@@ -50,7 +50,12 @@ func (c cli) statusWorkers(args []string) error {
 		return errors.New("status --limit must not be negative")
 	}
 
-	status, workers, err := c.readWorkerStatus(*statePath, *daemonURL)
+	statuses := parseStatusFilter(*statusFilter)
+	var cutoff time.Time
+	if !*all && len(statuses) == 0 {
+		cutoff = c.now().UTC().Add(-*since)
+	}
+	status, workers, err := c.readWorkerStatus(*statePath, *daemonURL, cutoff)
 	if err != nil {
 		return err
 	}
@@ -61,8 +66,6 @@ func (c cli) statusWorkers(args []string) error {
 			return fmt.Errorf("resolve status repo: %w", err)
 		}
 	}
-	statuses := parseStatusFilter(*statusFilter)
-	cutoff := c.now().UTC().Add(-*since)
 	filtered := make([]protocol.WorkerStatus, 0, len(workers))
 	for _, worker := range workers {
 		if repoFilter != "" && !sameStatusRepo(worker.Repo, repoFilter) {
@@ -72,9 +75,10 @@ func (c cli) statusWorkers(args []string) error {
 			if _, ok := statuses[strings.ToLower(worker.Status)]; !ok {
 				continue
 			}
-		} else if !*all && worker.UpdatedAt.Before(cutoff) && worker.Status != "working" && worker.Status != "pending" {
+		} else if !*all && worker.UpdatedAt.Before(cutoff) && !worker.RecentGate && worker.Status != "working" && worker.Status != "pending" {
 			continue
 		}
+		worker.RecentGate = false // filter metadata is not part of the CLI's JSON output
 		filtered = append(filtered, worker)
 	}
 	if *limit > 0 && len(filtered) > *limit {
@@ -100,7 +104,7 @@ func (c cli) statusWorkers(args []string) error {
 	return nil
 }
 
-func (c cli) readWorkerStatus(statePath, daemonURL string) (protocol.Status, []protocol.WorkerStatus, error) {
+func (c cli) readWorkerStatus(statePath, daemonURL string, cutoff time.Time) (protocol.Status, []protocol.WorkerStatus, error) {
 	if baseURL := configuredDaemonURL(daemonURL); baseURL != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -109,7 +113,7 @@ func (c cli) readWorkerStatus(statePath, daemonURL string) (protocol.Status, []p
 		if err != nil {
 			return protocol.Status{}, nil, fmt.Errorf("daemon status: %w", err)
 		}
-		response, err := client.Workers(ctx)
+		response, err := client.WorkersWithGateActivity(ctx, cutoff)
 		if err != nil {
 			return protocol.Status{}, nil, fmt.Errorf("daemon workers: %w", err)
 		}
@@ -142,16 +146,17 @@ func (c cli) readWorkerStatus(statePath, daemonURL string) (protocol.Status, []p
 	} else {
 		status.CodexTaskCount = taskStats.Total
 	}
-	return status, summarizeStatusWorkers(workers), nil
+	return status, summarizeStatusWorkers(workers, cutoff), nil
 }
 
-func summarizeStatusWorkers(workers []store.Worker) []protocol.WorkerStatus {
+func summarizeStatusWorkers(workers []store.Worker, cutoff time.Time) []protocol.WorkerStatus {
 	result := make([]protocol.WorkerStatus, 0, len(workers))
 	for _, worker := range workers {
 		result = append(result, protocol.WorkerStatus{
 			ID: worker.ID, Status: displayWorkerStatus(worker), Role: worker.Role, Issue: worker.Issue,
 			ValidationOf: worker.ValidationOf, ValidationStatus: worker.ValidationStatus, Worktree: truthfulWorkerWorktree(worker),
 			Repo: worker.ProjectRoot, Engine: worker.Engine, Capabilities: store.CapabilitiesForWorker(worker).Strings(), ThreadID: worker.ThreadID, Prompt: worker.Prompt, UpdatedAt: worker.UpdatedAt,
+			RecentGate: worker.UpdatedAt.Before(cutoff) && !worker.LastActivity().Before(cutoff),
 		})
 	}
 	return result

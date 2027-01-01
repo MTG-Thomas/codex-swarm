@@ -63,6 +63,7 @@ type WorkerStatus struct {
 	RuntimeOwner     string    `json:"runtime_owner,omitempty"`
 	Prompt           string    `json:"prompt,omitempty"`
 	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+	RecentGate       bool      `json:"recent_gate,omitempty"` // only requested by the status recency filter
 }
 
 // WorkersResponse is returned by the daemon workers endpoint.
