@@ -410,9 +410,29 @@ func TestIssueReportWithGitEntries(t *testing.T) {
 				retarget("second")
 				check("retarget to same bytes", false)
 				record()
+				nested := filepath.Join(repo, "real", "nested")
+				if err := os.MkdirAll(nested, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				write(filepath.Join(nested, "data"), "original")
+				if err := os.Symlink("real", filepath.Join(repo, "alias")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("nested", filepath.Join(repo, "real", "via")); err != nil {
+					t.Fatal(err)
+				}
+				retarget("alias/nested/data")
+				record()
+				retarget("alias/via/data")
+				check("changed directory alias", false)
+				record()
+				write(filepath.Join(nested, "data"), "modified")
+				check("edit through directory aliases", false)
 				write(filepath.Join(repo, ".gitignore"), "private\n")
 				write(filepath.Join(repo, "private"), "ignored")
-				for _, target := range []string{"private", "../outside", ".git/config", "entry", "missing"} {
+				write(filepath.Join(nested, "private"), "ignored")
+				for _, target := range []string{"private", "../outside", ".git/config", "entry", "missing",
+					"alias/via/private", "alias/via/missing", "entry/nested/data", "alias/via/data/child"} {
 					retarget(target)
 					if _, _, err := proofcache.Source(t.Context(), repo); err == nil {
 						t.Errorf("accepted unverifiable link to %q", target)

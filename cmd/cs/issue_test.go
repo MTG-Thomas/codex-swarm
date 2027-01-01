@@ -847,38 +847,48 @@ func TestIssueReportRejectsMixedWorktreeProofs(t *testing.T) {
 	}
 }
 
+func cloneCheckoutTestRepo(t *testing.T, seed string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(seed, ".gitignore"), []byte(".codex-swarm/worktrees/\n.codex-swarm/repo-hints.json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCLITestGit(t, seed, "add", ".")
+	runCLITestGit(t, seed, "commit", "-m", "configure checkout")
+	// Let Git create both checkouts with the same file modes under any umask.
+	repo := t.TempDir()
+	runCLITestGit(t, seed, "clone", "-c", "core.autocrlf=false", seed, repo)
+	return repo
+}
+
+func addReportWorktree(t *testing.T, state, repo, event string) string {
+	t.Helper()
+	worktree := filepath.Join(repo, ".codex-swarm", "worktrees", event)
+	runCLITestGit(t, repo, "worktree", "add", "--detach", worktree, "HEAD")
+	if _, err := store.NewJSONStore(state).UpdateWorker("w-report", func(w *store.Worker) error {
+		w.Worktree = worktree
+		if event == "native.task.bound" {
+			w.TaskEnvironment = store.NativeTaskEnvironmentWorktree
+		}
+		w.Events = append(w.Events, store.Event{At: w.UpdatedAt, Type: event})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return worktree
+}
+
 func TestIssueReportUsesWorkerCheckout(t *testing.T) {
-	repo := initCLITestRepo(t)
-	runCLITestGit(t, repo, "config", "core.autocrlf", "false")
-	writeRepoHintsWithQualityGate(t, repo)
-	if err := os.Chmod(filepath.Join(repo, "codex-swarm.hints.json"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".codex-swarm/worktrees/\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runCLITestGit(t, repo, "add", ".")
-	runCLITestGit(t, repo, "commit", "-m", "configure gate")
+	seed := initCLITestRepo(t)
+	writeRepoHintsWithQualityGate(t, seed)
+	repo := cloneCheckoutTestRepo(t, seed)
 	for _, event := range []string{"worktree.created", "native.task.bound"} {
 		t.Run(event, func(t *testing.T) {
-			worktree := filepath.Join(repo, ".codex-swarm", "worktrees", event)
-			runCLITestGit(t, repo, "worktree", "add", "--detach", worktree, "HEAD")
 			gh := installFakeGH(t, fakeGHState{})
 			state := filepath.Join(t.TempDir(), "state.db")
 			now := time.Date(2026, 6, 27, 12, 0, 0, 0, time.UTC)
 			issue := "owner/repo#42"
 			saveIssueReportWorker(t, state, issue, repo, now)
-			st := store.NewJSONStore(state)
-			if _, err := st.UpdateWorker("w-report", func(w *store.Worker) error {
-				w.Worktree = worktree
-				if event == "native.task.bound" {
-					w.TaskEnvironment = store.NativeTaskEnvironmentWorktree
-				}
-				w.Events = append(w.Events, store.Event{At: now, Type: event})
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
+			worktree := addReportWorktree(t, state, repo, event)
 			c := cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}, now: func() time.Time { return now }}
 			record := func(args ...string) error {
 				now = now.Add(time.Minute)
@@ -920,7 +930,7 @@ func TestIssueReportUsesWorkerCheckout(t *testing.T) {
 			if err := record("--worker", "w-report"); err != nil {
 				t.Fatal(err)
 			}
-			rows, err := st.ListGateEvidence()
+			rows, err := store.NewJSONStore(state).ListGateEvidence()
 			if err != nil || len(rows) != 4 || rows[1].TreeHash != rows[3].TreeHash {
 				t.Fatalf("expected matching initial checkout and parent digests, got %+v, %v", rows, err)
 			}
@@ -930,6 +940,86 @@ func TestIssueReportUsesWorkerCheckout(t *testing.T) {
 			if got := readFakeGHState(t, gh); len(got.Calls) != 1 {
 				t.Fatalf("GitHub calls = %v, want one report", got.Calls)
 			}
+		})
+	}
+}
+
+func TestIssueReportRejectsReplacedCheckoutProof(t *testing.T) {
+	repo := cloneCheckoutTestRepo(t, initCLITestRepo(t))
+	for _, event := range []string{"worktree.created", "native.task.bound"} {
+		t.Run(event, func(t *testing.T) {
+			gh := installFakeGH(t, fakeGHState{})
+			state := filepath.Join(t.TempDir(), "state.db")
+			now := time.Unix(100, 0).UTC()
+			issue := "owner/repo#42"
+			saveIssueReportWorker(t, state, issue, repo, now)
+			worktree := addReportWorktree(t, state, repo, event)
+			c := cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+			report := func(stage, wantErr string, args ...string) {
+				t.Helper()
+				before := len(readFakeGHState(t, gh).Comments)
+				err := c.run(append([]string{"issue", "report", "--state", state, "--worker", "w-report", "--issue", issue}, args...))
+				delta := len(readFakeGHState(t, gh).Comments) - before
+				t.Logf("%s fake POST delta=%d", stage, delta)
+				if wantErr == "" {
+					if err != nil || delta != 1 {
+						t.Errorf("%s: expected one report, got %v, %d comments", stage, err, delta)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), wantErr) || delta != 0 {
+					t.Errorf("%s: expected %q and no report, got %v, %d comments", stage, wantErr, err, delta)
+				}
+			}
+			marker := filepath.Join(worktree, "marker")
+			record := func(args ...string) {
+				t.Helper()
+				// Evaluate test -f without requiring a POSIX shell on Windows.
+				code := "1"
+				if info, err := os.Stat(marker); err == nil && info.Mode().IsRegular() {
+					code = "0"
+				} else if !os.IsNotExist(err) {
+					t.Fatalf("unexpected marker: %v, %v", info, err)
+				}
+				now = now.Add(time.Minute)
+				if err := c.run(append([]string{"gate", "record", "--state", state, "--gate", "test", "--command", "test -f marker", "--exit-code", code}, args...)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			report("ungated checkout", "")
+			// Only the real worktree has local hints. Git ignores them, so the
+			// parent and worktree still have identical visible files and HEAD.
+			if err := os.Mkdir(filepath.Join(worktree, ".codex-swarm"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			hints := `{"quality_gates":[{"id":"test","command":"test -f marker"}]}`
+			if err := os.WriteFile(filepath.Join(worktree, ".codex-swarm", "repo-hints.json"), []byte(hints), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			record("--worker", "w-report")
+			report("local gate failure", "cached command failed")
+			if err := os.Rename(worktree, worktree+"-moved"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(worktree, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			report("missing local hints", "worktree")
+			report("explicit gate", "worktree", "--gate", "test")
+			if err := os.WriteFile(marker, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			record("--repo", worktree)
+			if err := os.Rename(worktree, worktree+"-replacement"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(worktree+"-moved", worktree); err != nil {
+				t.Fatal(err)
+			}
+			report("pass from replacement", "worktree mismatch")
+			if err := os.WriteFile(marker, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			record("--repo", worktree)
+			report("shared pass from restored worktree", "")
 		})
 	}
 }
@@ -981,16 +1071,19 @@ func TestIssueReportRespectsNewerGateThroughCheckoutAlias(t *testing.T) {
 		}
 	}
 	record(repo, "0")
+	report := []string{"issue", "report", "--state", state, "--worker", "w-report", "--issue", issue}
+	if err := c.run(report); err != nil {
+		t.Fatalf("ordinary subdirectory project: %v", err)
+	}
 	record(alias, "1")
 	if err := os.Remove(alias); err != nil {
 		t.Fatal(err)
 	}
-	report := []string{"issue", "report", "--state", state, "--worker", "w-report", "--issue", issue}
 	if err := c.run(report); err == nil || !strings.Contains(err.Error(), "cached command failed") {
 		t.Fatalf("later failure under alias was lost: %v", err)
 	}
-	if got := readFakeGHState(t, gh); len(got.Calls) != 0 {
-		t.Fatalf("unexpected GitHub calls = %v", got.Calls)
+	if got := readFakeGHState(t, gh); len(got.Calls) != 1 || len(got.Comments) != 1 {
+		t.Fatalf("expected only the initial report, got %v", got.Calls)
 	}
 }
 

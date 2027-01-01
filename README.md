@@ -516,8 +516,8 @@ cs gate record --worker <worker-id> --gate test `
 Run each command in the worker's checkout before recording its result.
 With `--worker`, recording and reporting use the confirmed managed or host
 worktree, falling back to the project root only for workers without one.
-Git must identify a confirmed worktree as the checkout root. If Git finds
-only a parent repository, the recorded result cannot satisfy a gate.
+Git must identify a confirmed worktree as the checkout root, even when
+no gates are visible. A missing worktree can hide its local requirements.
 An explicit `--repo` must point to the same directory. Directory aliases
 resolve to one checkout. The default gate list includes both checkout and
 project requirements. Conflicting commands for one gate ID block reuse.
@@ -544,13 +544,17 @@ the current CLI after the older timestamps.
 
 Record each result against the same Git HEAD and worktree contents. The CLI
 hashes tracked and non-ignored untracked files at recording and reporting time.
+The digest includes the project's path relative to the Git root. A result
+from a subdirectory cannot stand in for a checkout restored at the same path.
+Refresh older proofs that lack this directory identity.
 Staging unchanged files or deletions preserves the digest. Keep build outputs
 outside that set. This repository ignores the `cs` and `csd` binaries at its
 root. Source files in directories with those names still count. Other
 projects use their own Git ignore rules.
 
-Relative symlinks must resolve to paths covered by the same checkout’s file
-list. The digest includes the link text and the visible target contents.
+Relative symlinks, including directory links within a target path, must
+resolve within the same checkout’s file list. The digest includes the link
+text and the visible target contents.
 External, ignored, missing or cyclic targets block verification. Initialized
 submodules contribute their checked-out HEAD and their own tracked and
 visible untracked files. The CLI never initializes or fetches submodules.

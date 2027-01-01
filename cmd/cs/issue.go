@@ -217,6 +217,12 @@ func requireFreshGateEvidence(st *store.JSONStore, worker store.Worker, required
 		return err
 	}
 	if len(required) == 0 {
+		// A replaced checkout can hide local gate requirements.
+		if truthfulWorkerWorktree(worker) != "" {
+			if err := proofcache.VerifyWorktreeRoot(context.Background(), repoRoot); err != nil {
+				return fmt.Errorf("cannot verify worktree for worker %s in %s: %w", worker.ID, repoRoot, err)
+			}
+		}
 		return nil
 	}
 	evidence, err := st.ListGateEvidence()

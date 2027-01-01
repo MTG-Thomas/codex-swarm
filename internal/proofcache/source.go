@@ -33,6 +33,23 @@ func WorktreeSource(ctx context.Context, repo string) (head, digest string, err 
 	return source(ctx, repo, 0, &remaining, true)
 }
 
+// VerifyWorktreeRoot checks a confirmed checkout without hashing files or
+// requiring a commit when no gates are configured.
+func VerifyWorktreeRoot(ctx context.Context, repo string) error {
+	out, err := gitOutput(ctx, repo, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return fmt.Errorf("resolve Git worktree root: %w", err)
+	}
+	return checkWorktreeRoot(repo, strings.TrimSuffix(string(out), "\n"))
+}
+
+func checkWorktreeRoot(repo, top string) error {
+	if !SameCheckout(top, repo) {
+		return fmt.Errorf("Git worktree root %q differs from checkout %q", top, repo)
+	}
+	return nil
+}
+
 func source(ctx context.Context, repo string, depth int, remaining *int, requireRoot bool) (head, digest string, err error) {
 	if depth > 8 || *remaining == 0 {
 		return "", "", fmt.Errorf("submodule limit exceeded")
@@ -44,16 +61,19 @@ func source(ctx context.Context, repo string, depth int, remaining *int, require
 			return "", "", fmt.Errorf("cannot verify initialized submodule")
 		}
 	}
-	out, err := gitOutput(ctx, repo, "rev-parse", "--show-toplevel", "--verify", "HEAD")
+	out, err := gitOutput(ctx, repo, "rev-parse", "--show-toplevel", "--show-prefix", "--verify", "HEAD")
 	if err != nil {
 		return "", "", fmt.Errorf("resolve Git worktree and HEAD: %w", err)
 	}
-	top, head, ok := strings.Cut(strings.TrimSuffix(string(out), "\n"), "\n")
-	if !ok || head == "" || strings.Contains(head, "\n") {
+	parts := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
 		return "", "", fmt.Errorf("cannot identify Git worktree and HEAD")
 	}
-	if requireRoot && !SameCheckout(top, repo) {
-		return "", "", fmt.Errorf("Git worktree root %q differs from checkout %q", top, repo)
+	top, prefix, head := parts[0], parts[1], parts[2]
+	if requireRoot {
+		if err := checkWorktreeRoot(repo, top); err != nil {
+			return "", "", err
+		}
 	}
 	entries, err := worktreeEntries(ctx, top)
 	if err != nil {
@@ -65,6 +85,9 @@ func source(ctx context.Context, repo string, depth int, remaining *int, require
 	}
 	defer root.Close()
 	h := sha256.New()
+	// The same path can alternate between a checkout and a directory in
+	// its parent. Bind even the empty root prefix to exclude older hashes.
+	fmt.Fprintf(h, "\x00prefix %s\x00", prefix)
 	buf := make([]byte, 32*1024)
 	dirs := make(map[string]bool)
 	links := make(map[string]string)
@@ -119,18 +142,31 @@ func source(ctx context.Context, repo string, depth int, remaining *int, require
 // Resolve links only in the set of paths already hashed. Never open a
 // link target, which might lead outside the checkout or into ignored data.
 func verifyLinks(entries, dirs map[string]bool, links map[string]string) error {
-	for name, target := range links {
+	for name := range links {
+		target := name
 		for range 32 {
-			if links[target] == "" {
+			next, ok := expandLink(target, links)
+			if !ok {
 				break
 			}
-			target = links[target]
+			target = next
 		}
 		if _, visible := entries[target]; (!visible && !dirs[target]) || links[target] != "" {
 			return fmt.Errorf("link %q has no verifiable worktree target", name)
 		}
 	}
 	return nil
+}
+
+// Expand one link, keeping any path below it for the next hop. A listed
+// link cannot have listed children, so only one prefix can match.
+func expandLink(target string, links map[string]string) (string, bool) {
+	for end := len(target); end > 0; end = strings.LastIndexByte(target[:end], '/') {
+		if next, ok := links[target[:end]]; ok {
+			return next + target[end:], true
+		}
+	}
+	return "", false
 }
 
 func gitOutput(ctx context.Context, repo string, args ...string) ([]byte, error) {
