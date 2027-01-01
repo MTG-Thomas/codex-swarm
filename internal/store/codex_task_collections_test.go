@@ -62,6 +62,13 @@ func TestCodexTaskCollectionStagesReplaysAndFinalizesCompleteSnapshot(t *testing
 	if !second.ObservedAt.Equal(firstAt) {
 		t.Fatalf("second page observed_at = %v, want %v", second.ObservedAt, firstAt)
 	}
+	progress, err = st.GetCodexTaskCollectionStatus("local", "observation-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progress.Pages != 2 || progress.NextPage != 0 || progress.NextCursor != "" || progress.FinalizedAt != nil || progress.Coverage != "" {
+		t.Fatalf("terminal page awaiting finish = %#v", progress)
+	}
 
 	finished, err := st.FinishCodexTaskCollection(CodexTaskCollectionFinishRequest{
 		HostID: " local ", ObservationID: " observation-1 ", Coverage: " COMPLETE ",
@@ -119,6 +126,48 @@ func TestCodexTaskCollectionStagesReplaysAndFinalizesCompleteSnapshot(t *testing
 	_, err = st.AddCodexTaskCollectionPage(CodexTaskCollectionPageRequest{HostID: "local", ObservationID: "observation-1", Page: 3, ObservedAt: firstAt})
 	if !errors.Is(err, ErrCodexTaskCollectionFinalized) {
 		t.Fatalf("new page after finish error = %v", err)
+	}
+}
+
+func TestCodexTaskCollectionStatusPageBounds(t *testing.T) {
+	for _, test := range []struct{ pages, wantNext int }{
+		{0, 1},
+		{maxCodexTaskCollectionPages - 1, maxCodexTaskCollectionPages},
+		{maxCodexTaskCollectionPages, 0},
+	} {
+		t.Run(fmt.Sprintf("pages=%d", test.pages), func(t *testing.T) {
+			st := NewJSONStore(filepath.Join(t.TempDir(), "state.db"))
+			at := formatDBTime(time.Now().UTC())
+			cursor := ""
+			// Seed a contiguous chain in one transaction to avoid rescanning
+			// every earlier page on each append near the limit.
+			if err := st.withStateLock(func() error {
+				if _, err := st.tx.Exec(`INSERT INTO codex_task_collections
+					(host_id, observation_id, observed_at, page_count, created_at)
+					VALUES ('host', 'obs', ?, ?, ?)`, at, test.pages, at); err != nil {
+					return err
+				}
+				for page := 1; page <= test.pages; page++ {
+					next := fmt.Sprintf(" cursor-%d ", page)
+					if _, err := st.tx.Exec(`INSERT INTO codex_task_collection_pages
+						(host_id, observation_id, page_number, cursor, next_cursor, fingerprint, tasks, task_count, created_at)
+						VALUES ('host', 'obs', ?, ?, ?, 'fixture', ?, 0, ?)`, page, cursor, next, []byte(`[]`), at); err != nil {
+						return err
+					}
+					cursor = next
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			status, err := st.GetCodexTaskCollectionStatus("host", "obs")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status.Pages != test.pages || status.NextPage != test.wantNext || status.NextCursor != cursor || status.FinalizedAt != nil {
+				t.Fatalf("status = %#v, want next page %d and cursor %q", status, test.wantNext, cursor)
+			}
+		})
 	}
 }
 
@@ -279,6 +328,13 @@ func TestCodexTaskCollectionCompleteRequiresTerminalCursorButWindowCanFinalize(t
 	}
 	if finished.Ingest.Coverage != CodexTaskCoverageWindow || finished.Ingest.Observed != 1 {
 		t.Fatalf("finish = %#v", finished)
+	}
+	status, err := st.GetCodexTaskCollectionStatus("host", "obs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.NextPage != 0 || status.NextCursor != "more" || status.FinalizedAt == nil {
+		t.Fatalf("finalized window = %#v", status)
 	}
 }
 

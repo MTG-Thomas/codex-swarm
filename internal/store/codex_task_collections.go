@@ -223,7 +223,7 @@ func (s *JSONStore) AddCodexTaskCollectionPage(request CodexTaskCollectionPageRe
 }
 
 // GetCodexTaskCollectionStatus returns enough durable state for an interrupted
-// host collector to resume the next page without exposing staged task data.
+// host collector to resume paging or finish without exposing staged task data.
 func (s *JSONStore) GetCodexTaskCollectionStatus(hostID, observationID string) (CodexTaskCollectionStatus, error) {
 	hostID = strings.TrimSpace(hostID)
 	observationID = strings.TrimSpace(observationID)
@@ -265,13 +265,15 @@ func (s *JSONStore) GetCodexTaskCollectionStatus(hostID, observationID string) (
 				return err
 			}
 			status.FinalizedAt = &at
-		} else {
-			status.NextPage = status.Pages + 1
 		}
 		if status.Pages > 0 {
 			if err := s.tx.QueryRow(`SELECT next_cursor FROM codex_task_collection_pages WHERE host_id=? AND observation_id=? AND page_number=?`, hostID, observationID, status.Pages).Scan(&status.NextCursor); err != nil {
 				return err
 			}
+		}
+		terminal := status.Pages > 0 && status.NextCursor == ""
+		if status.FinalizedAt == nil && !terminal && status.Pages < maxCodexTaskCollectionPages {
+			status.NextPage = status.Pages + 1
 		}
 		return nil
 	})
