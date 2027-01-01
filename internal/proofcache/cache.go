@@ -22,9 +22,10 @@ type Query struct {
 }
 
 // EventOrder combines the shared ledger cutoff with worker log positions
-// for legacy evidence and results timestamped exactly at an edit.
+// for workers whose cutoff is unknown.
 type EventOrder struct {
 	cutoff int64
+	known  bool
 	edit   int
 	gates  map[string]int
 }
@@ -35,7 +36,7 @@ func (o EventOrder) followsEdit(id string) bool {
 
 // GateOrder captures the reporting worker's last work change.
 func GateOrder(worker store.Worker) EventOrder {
-	order := EventOrder{cutoff: worker.GateCutoff, gates: make(map[string]int)}
+	order := EventOrder{cutoff: worker.GateCutoff, known: worker.GateCutoffKnown, gates: make(map[string]int)}
 	for i, event := range worker.Events {
 		if event.Type != "quality.gate" {
 			if event.At.Equal(worker.UpdatedAt) {
@@ -50,51 +51,48 @@ func GateOrder(worker store.Worker) EventOrder {
 	return order
 }
 
-func (q Query) latest(evidence []store.GateEvidence, gateID string) (*store.GateEvidence, error) {
-	var candidate, failure, legacy *store.GateEvidence
-	ambiguous := false
-	for i := range evidence {
-		row := &evidence[i]
-		if strings.TrimSpace(row.GateID) != gateID || row.Repo == "" || !SameCheckout(row.Repo, q.Repo) {
-			continue
-		}
-		if row.ExitCode != 0 && (failure == nil || row.CreatedAt.After(failure.CreatedAt)) {
-			failure = row
-		}
-		if row.Sequence == 0 && (legacy == nil || row.CreatedAt.After(legacy.CreatedAt)) {
-			legacy = row
-		}
-		if candidate == nil || row.Sequence > candidate.Sequence {
-			candidate, ambiguous = row, false
-			continue
-		}
-		if row.Sequence < candidate.Sequence {
-			continue
-		}
-		// Only a complete worker log can order multiple legacy results.
-		pos, prev := q.Order.gates[row.ID], q.Order.gates[candidate.ID]
-		if row.Sequence != 0 || pos == 0 || prev == 0 || pos == prev {
-			ambiguous = true
-		} else if pos > prev {
-			candidate = row
-		}
+// History selects the current result within one caller-defined gate group.
+// Only a sequenced pass can supersede a failure or legacy evidence.
+type History struct {
+	latest, failure    *store.GateEvidence
+	duplicate, unknown bool
+	before             int64
+	legacyTime         time.Time
+}
+
+func (h *History) Add(row *store.GateEvidence) {
+	if row.ExitCode != 0 && (h.failure == nil || row.CreatedAt.After(h.failure.CreatedAt)) {
+		h.failure = row
 	}
-	if candidate == nil {
+	if row.Sequence <= 0 {
+		h.unknown = h.unknown || row.ObservedBefore <= 0
+		h.before = max(h.before, row.ObservedBefore)
+		if row.CreatedAt.After(h.legacyTime) {
+			h.legacyTime = row.CreatedAt
+		}
+		return
+	}
+	if h.latest == nil || row.Sequence > h.latest.Sequence {
+		h.latest, h.duplicate = row, false
+	} else if row.Sequence == h.latest.Sequence {
+		h.duplicate = true
+	}
+}
+
+// Current returns a blocking failure when a pass cannot supersede it.
+func (h History) Current() (*store.GateEvidence, error) {
+	if h.latest == nil && !h.unknown && h.before == 0 {
 		return nil, fmt.Errorf("missing evidence")
 	}
-	// Only an unambiguously later pass with a strictly newer timestamp
-	// can supersede a failure.
-	if failure != nil && (ambiguous || !candidate.CreatedAt.After(failure.CreatedAt)) {
-		return failure, nil
+	ambiguous := h.latest == nil || h.duplicate || h.unknown || h.latest.Sequence < h.before ||
+		(h.before > 0 && !h.latest.CreatedAt.After(h.legacyTime))
+	if h.failure != nil && (ambiguous || !h.latest.CreatedAt.After(h.failure.CreatedAt)) {
+		return h.failure, nil
 	}
-	if ambiguous || (candidate.Sequence > 0 && legacy != nil && !candidate.CreatedAt.After(legacy.CreatedAt)) {
+	if ambiguous {
 		return nil, fmt.Errorf("cannot order gate results without recording history")
 	}
-	pos := q.Order.gates[candidate.ID]
-	if (q.Order.cutoff > 0 && candidate.Sequence <= q.Order.cutoff) || (pos > 0 && pos < q.Order.edit) {
-		return nil, fmt.Errorf("stale evidence: gate preceded the worker update")
-	}
-	return candidate, nil
+	return h.latest, nil
 }
 
 // Lookup returns the newest reusable proof for the requested gate.
@@ -103,7 +101,14 @@ func Lookup(evidence []store.GateEvidence, query Query) (store.GateEvidence, err
 	if gateID == "" {
 		return store.GateEvidence{}, fmt.Errorf("gate id is required")
 	}
-	candidate, err := query.latest(evidence, gateID)
+	var history History
+	for i := range evidence {
+		row := &evidence[i]
+		if strings.TrimSpace(row.GateID) == gateID && row.Repo != "" && SameCheckout(row.Repo, query.Repo) {
+			history.Add(row)
+		}
+	}
+	candidate, err := history.Current()
 	if err != nil {
 		return store.GateEvidence{}, err
 	}
@@ -113,13 +118,18 @@ func Lookup(evidence []store.GateEvidence, query Query) (store.GateEvidence, err
 	if head := strings.TrimSpace(query.Head); strings.TrimSpace(candidate.Commit) != head {
 		return store.GateEvidence{}, fmt.Errorf("HEAD mismatch: cached %s does not match current %s", strings.TrimSpace(candidate.Commit), head)
 	}
-	if !query.NotBefore.IsZero() && candidate.CreatedAt.Before(query.NotBefore) {
+	pos := query.Order.gates[candidate.ID]
+	if (candidate.Sequence > 0 && candidate.Sequence <= query.Order.cutoff) || (pos > 0 && pos < query.Order.edit) {
+		return store.GateEvidence{}, fmt.Errorf("stale evidence: gate preceded the worker update")
+	}
+	ordered := query.Order.known && candidate.Sequence > query.Order.cutoff && candidate.TreeHash != ""
+	if !ordered && !query.NotBefore.IsZero() && candidate.CreatedAt.Before(query.NotBefore) {
 		return store.GateEvidence{}, fmt.Errorf("stale evidence: cached %s is older than required %s", candidate.CreatedAt.Format(time.RFC3339), query.NotBefore.Format(time.RFC3339))
 	}
 	if query.RequirePassed && candidate.ExitCode != 0 {
 		return store.GateEvidence{}, fmt.Errorf("cached command failed with exit code %d", candidate.ExitCode)
 	}
-	if !query.NotBefore.IsZero() && candidate.CreatedAt.Equal(query.NotBefore) && !query.Order.followsEdit(candidate.ID) {
+	if !ordered && !query.NotBefore.IsZero() && candidate.CreatedAt.Equal(query.NotBefore) && !query.Order.followsEdit(candidate.ID) {
 		return store.GateEvidence{}, fmt.Errorf("stale evidence: cannot verify that the gate followed the worker update at %s", query.NotBefore.Format(time.RFC3339Nano))
 	}
 	if strings.TrimSpace(query.Head) == "" || candidate.TreeHash == "" || candidate.TreeHash != query.TreeHash {

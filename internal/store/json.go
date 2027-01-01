@@ -235,7 +235,7 @@ func (s *JSONStore) GetWorker(id string) (Worker, error) {
 		if !found {
 			return ErrWorkerNotFound
 		}
-		worker.GateCutoff, _, err = getRecord[int64](s.tx, "gate_cutoff", id)
+		worker.GateCutoff, worker.GateCutoffKnown, err = getRecord[int64](s.tx, "gate_cutoff", id)
 		if err != nil {
 			return err
 		}
@@ -380,9 +380,7 @@ func (s *JSONStore) RecordGate(evidence GateEvidence) error {
 			At: evidence.CreatedAt, Type: "quality.gate", WorkerID: worker.ID, EvidenceID: evidence.ID,
 			Message: fmt.Sprintf("gate=%s exit=%d command=%s", evidence.GateID, evidence.ExitCode, evidence.Command),
 		})
-		// Activity alone moves neither UpdatedAt nor the worker's proof cutoff.
-		_, err = s.putRecord("worker", worker.ID, worker)
-		return err
+		return s.upsert("worker", worker.ID, worker)
 	})
 }
 
@@ -396,6 +394,13 @@ func (s *JSONStore) saveGateEvidence(evidence GateEvidence) error {
 	evidence.Sequence = last + 1
 	if evidence.Sequence <= 0 {
 		return errors.New("invalid gate evidence sequence")
+	}
+	// Unmarked legacy rows predate the triggers. Only results recorded
+	// from this transaction onward can establish that they superseded them.
+	if _, err := s.tx.Exec(`INSERT INTO records(kind,id,payload,updated_at)
+		VALUES('gate_start','singleton',?,?) ON CONFLICT(kind,id) DO NOTHING`,
+		evidence.Sequence, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
 	}
 	if err := s.upsert("gate_sequence", "singleton", evidence.Sequence); err != nil {
 		return err
@@ -411,6 +416,24 @@ func (s *JSONStore) ListGateEvidence() ([]GateEvidence, error) {
 		evidence, err = listRecords[GateEvidence](s.tx, "gate_evidence")
 		if err != nil {
 			return err
+		}
+		first, _, err := getRecord[int64](s.tx, "gate_start", "singleton")
+		if err != nil {
+			return err
+		}
+		for i := range evidence {
+			row := &evidence[i]
+			if row.Sequence != 0 {
+				continue
+			}
+			last, found, err := getRecord[int64](s.tx, "gate_seen", row.ID)
+			if err != nil {
+				return err
+			}
+			row.ObservedBefore = first
+			if found {
+				row.ObservedBefore = last + 1
+			}
 		}
 		sort.Slice(evidence, func(i, j int) bool {
 			return evidence[i].TakesPrecedenceOver(evidence[j])
@@ -977,6 +1000,14 @@ func (s *JSONStore) ensureSQLite() error {
 	return nil
 }
 
+// A worker edit or an unsequenced write supersedes all results through
+// the last committed sequence. The primary key keeps these lookups local.
+const captureGateOrder = `
+	INSERT INTO records(kind,id,payload,updated_at)
+	SELECT CASE NEW.kind WHEN 'worker' THEN 'gate_cutoff' ELSE 'gate_seen' END, NEW.id,
+		COALESCE((SELECT payload FROM records WHERE kind='gate_sequence' AND id='singleton'),0), NEW.updated_at
+	WHERE NEW.kind='worker' OR COALESCE(json_extract(CAST(NEW.payload AS TEXT),'$.sequence'),0)=0`
+
 func openSQLite(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create state directory: %w", err)
@@ -1000,6 +1031,22 @@ func openSQLite(path string) (*sql.DB, error) {
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY(kind, id)
 		)`,
+		// Use the same committed sequence for every writer, including older
+		// CLIs. A gate-only append leaves every work field intact. Compare
+		// event counts because older writers omit newer event fields.
+		`CREATE TRIGGER IF NOT EXISTS gate_order_insert AFTER INSERT ON records
+			WHEN NEW.kind IN ('worker','gate_evidence')
+			BEGIN ` + captureGateOrder + ` ON CONFLICT(kind,id) DO NOTHING; END`,
+		`CREATE TRIGGER IF NOT EXISTS gate_order_update AFTER UPDATE OF payload ON records
+			WHEN NEW.kind IN ('worker','gate_evidence') AND NEW.payload <> OLD.payload
+				AND NOT (NEW.kind='worker'
+					AND json_extract(CAST(NEW.payload AS TEXT),'$.events[#-1].type') IS 'quality.gate'
+					AND json_remove(CAST(NEW.payload AS TEXT),'$.events','$.updated_at') =
+						json_remove(CAST(OLD.payload AS TEXT),'$.events','$.updated_at')
+					AND json_array_length(CAST(NEW.payload AS TEXT),'$.events') =
+						1 + COALESCE(json_array_length(CAST(OLD.payload AS TEXT),'$.events'),0))
+			BEGIN ` + captureGateOrder + ` ON CONFLICT(kind,id) DO UPDATE SET
+				payload=excluded.payload,updated_at=excluded.updated_at; END`,
 		`CREATE TABLE IF NOT EXISTS messages (
 			id TEXT PRIMARY KEY,
 			request_id TEXT NOT NULL UNIQUE,
@@ -1274,39 +1321,20 @@ func readState(q sqlExecutor) (state stateFile, err error) {
 }
 
 func (s *JSONStore) upsert(kind, id string, value any) error {
-	result, err := s.putRecord(kind, id, value)
-	if err != nil || kind != "worker" {
-		return err
-	}
-	// A changed worker cannot reuse any result already committed, even
-	// when another worker produced it and the clock has moved backwards.
-	changed, err := result.RowsAffected()
-	if err != nil || changed == 0 {
-		return err
-	}
-	last, found, err := getRecord[int64](s.tx, "gate_sequence", "singleton")
-	if err != nil || !found {
-		return err
-	}
-	_, err = s.putRecord("gate_cutoff", id, last)
-	return err
-}
-
-func (s *JSONStore) putRecord(kind, id string, value any) (sql.Result, error) {
 	if s.tx == nil {
-		return nil, errors.New("write state outside SQLite transaction")
+		return errors.New("write state outside SQLite transaction")
 	}
 	payload, err := json.Marshal(value)
 	if err != nil {
-		return nil, fmt.Errorf("marshal %s %s: %w", kind, id, err)
+		return fmt.Errorf("marshal %s %s: %w", kind, id, err)
 	}
-	result, err := s.tx.Exec(`INSERT INTO records(kind,id,payload,updated_at) VALUES(?,?,?,?)
+	_, err = s.tx.Exec(`INSERT INTO records(kind,id,payload,updated_at) VALUES(?,?,?,?)
 		ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at
 		WHERE records.payload <> excluded.payload`, kind, id, payload, time.Now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
-		return nil, fmt.Errorf("upsert SQLite %s %s: %w", kind, id, err)
+		return fmt.Errorf("upsert SQLite %s %s: %w", kind, id, err)
 	}
-	return result, nil
+	return nil
 }
 
 func appendRecord(state *stateFile, kind string, payload []byte) error {
@@ -1344,7 +1372,8 @@ func unmarshalAppend[T any](payload []byte, target *[]T) error {
 }
 
 func writeState(q sqlExecutor, state stateFile) error {
-	if _, err := q.Exec(`DELETE FROM records`); err != nil {
+	// Keep the ordering metadata that is not part of the legacy state file.
+	if _, err := q.Exec(`DELETE FROM records WHERE kind NOT IN ('gate_sequence','gate_cutoff','gate_seen','gate_start')`); err != nil {
 		return err
 	}
 	records := make(map[string]map[string]any)

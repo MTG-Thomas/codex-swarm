@@ -236,3 +236,149 @@ func TestIssueReportSharesGateOrderAcrossWorkers(t *testing.T) {
 		})
 	}
 }
+
+func TestIssueReportUsesWorkerCutoffAcrossClockChanges(t *testing.T) {
+	repo := initCLITestRepo(t)
+	gh := installFakeGH(t, fakeGHState{})
+	state := filepath.Join(t.TempDir(), "state.db")
+	now := time.Unix(100, 0).UTC()
+	issue := "owner/repo#42"
+	saveIssueReportWorker(t, state, issue, repo, now)
+	other := mustGetWorker(t, state, "w-report")
+	other.ID = "w-other"
+	if err := store.NewJSONStore(state).SaveWorker(other); err != nil {
+		t.Fatal(err)
+	}
+	c := cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+	report := []string{"issue", "report", "--state", state, "--worker", "w-report", "--issue", issue, "--gate", "vet"}
+	for i, worker := range []string{"", other.ID, "", other.ID} {
+		now = now.Add(time.Hour)
+		if err := c.run([]string{"report", "--state", state, "--note", now.String(), "w-report", "done"}); err != nil {
+			t.Fatal(err)
+		}
+		if i > 0 && c.run(report) == nil {
+			t.Fatal("reused proof after edit")
+		}
+		if i >= 2 {
+			now = now.Add(-time.Second)
+		}
+		args := []string{"gate", "record", "--state", state, "--repo", repo, "--gate", "vet", "--command", "go vet ./..."}
+		if worker != "" {
+			args = append(args, "--worker", worker)
+		}
+		if err := c.run(args); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.run(report); err != nil {
+			t.Errorf("pass %d after edit, producer %q: %v", i, worker, err)
+		}
+	}
+	if got := readFakeGHState(t, gh); len(got.Calls) != 4 {
+		t.Errorf("fake GitHub calls = %v, want 4", got.Calls)
+	}
+}
+
+func TestIssueReportWithGitEntries(t *testing.T) {
+	for _, kind := range []string{"symlink", "submodule"} {
+		t.Run(kind, func(t *testing.T) {
+			repo := initCLITestRepo(t)
+			gh := installFakeGH(t, fakeGHState{})
+			state := filepath.Join(t.TempDir(), "state.db")
+			start := time.Unix(100, 0).UTC()
+			issue := "owner/repo#42"
+			saveIssueReportWorker(t, state, issue, repo, start)
+			c := cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}, now: func() time.Time { return start.Add(time.Minute) }}
+			write := func(path, data string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(stage string, want bool) {
+				t.Helper()
+				before := len(readFakeGHState(t, gh).Comments)
+				err := c.run([]string{"issue", "report", "--state", state, "--worker", "w-report", "--issue", issue, "--gate", "vet"})
+				delta := len(readFakeGHState(t, gh).Comments) - before
+				t.Logf("%s fake POST delta=%d", stage, delta)
+				if (err == nil) != want || (delta == 1) != want {
+					t.Errorf("%s: report error = %v, fake POST delta = %d, want success %v", stage, err, delta, want)
+				}
+			}
+			record := func() {
+				t.Helper()
+				if err := c.run([]string{"gate", "record", "--state", state, "--worker", "w-report", "--gate", "vet", "--command", "go vet ./..."}); err != nil {
+					t.Fatal(err)
+				}
+				check("unchanged", true)
+			}
+			entry := filepath.Join(repo, "entry")
+			if kind == "symlink" {
+				write(filepath.Join(repo, "second"), "# test\n")
+				if err := os.Symlink("README.md", entry); err != nil {
+					if runtime.GOOS == "windows" {
+						t.Skipf("Windows runner cannot create a test symlink: %v", err)
+					}
+					t.Fatal(err)
+				}
+				runCLITestGit(t, repo, "add", "entry", "second")
+				runCLITestGit(t, repo, "commit", "-m", "track link")
+				record()
+				write(filepath.Join(repo, "README.md"), "changed")
+				check("target edit", false)
+				write(filepath.Join(repo, "README.md"), "# test\n")
+				retarget := func(target string) {
+					t.Helper()
+					if err := os.Remove(entry); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(target, entry); err != nil {
+						t.Fatal(err)
+					}
+				}
+				retarget("second")
+				check("retarget to same bytes", false)
+				record()
+				write(filepath.Join(repo, ".gitignore"), "private\n")
+				write(filepath.Join(repo, "private"), "ignored")
+				for _, target := range []string{"private", "../outside", ".git/config", "entry", "missing"} {
+					retarget(target)
+					if _, _, err := proofcache.Source(t.Context(), repo); err == nil {
+						t.Errorf("accepted unverifiable link to %q", target)
+					}
+				}
+				return
+			}
+			// A local repository committed as a gitlink needs no transport.
+			if err := os.Mkdir(entry, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			runCLITestGit(t, entry, "init")
+			runCLITestGit(t, entry, "config", "user.name", "Test User")
+			runCLITestGit(t, entry, "config", "user.email", "test@example.com")
+			write(filepath.Join(entry, "file"), "initial")
+			runCLITestGit(t, entry, "add", "file")
+			runCLITestGit(t, entry, "commit", "-m", "initial")
+			runCLITestGit(t, repo, "add", "entry")
+			runCLITestGit(t, repo, "commit", "-m", "track gitlink")
+			record()
+			runCLITestGit(t, entry, "commit", "--allow-empty", "-m", "new head")
+			check("different submodule HEAD", false)
+			record()
+			write(filepath.Join(entry, "file"), "dirty")
+			check("tracked edit", false)
+			record()
+			write(filepath.Join(entry, "extra"), "untracked")
+			check("visible untracked file", false)
+			record()
+			if err := os.Rename(entry, filepath.Join(t.TempDir(), "detached")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(entry, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := proofcache.Source(t.Context(), repo); err == nil {
+				t.Fatal("used the parent checkout for an uninitialized submodule")
+			}
+		})
+	}
+}

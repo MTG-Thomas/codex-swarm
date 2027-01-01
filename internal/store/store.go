@@ -75,7 +75,8 @@ type Worker struct {
 	UpdatedAt        time.Time             `json:"updated_at"`
 	Events           []Event               `json:"events,omitempty"`
 	// GetWorker loads this local proof boundary separately from the public worker record.
-	GateCutoff int64 `json:"-"`
+	GateCutoff      int64 `json:"-"`
+	GateCutoffKnown bool  `json:"-"`
 }
 
 // LastActivity includes gate records for cleanup without moving the proof
@@ -437,10 +438,12 @@ type GateEvidence struct {
 	Commit    string    `json:"commit,omitempty"`
 	TreeHash  string    `json:"tree_hash,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// ObservedBefore is the earliest sequence that can supersede this legacy row.
+	ObservedBefore int64 `json:"-"`
 }
 
-// TakesPrecedenceOver orders gate results newest first. A pass must be
-// strictly newer to supersede a failure.
+// TakesPrecedenceOver sorts the activity listing by display time. Proof
+// selection uses ledger order and checks all failures in the group.
 func (g GateEvidence) TakesPrecedenceOver(other GateEvidence) bool {
 	if g.CreatedAt.Equal(other.CreatedAt) {
 		return g.ExitCode != 0 && other.ExitCode == 0

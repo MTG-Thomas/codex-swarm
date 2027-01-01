@@ -12,6 +12,7 @@ import (
 func TestLookupReturnsMatchingProof(t *testing.T) {
 	now := time.Date(2026, 6, 27, 19, 20, 0, 0, time.UTC)
 	proof, err := Lookup([]store.GateEvidence{{
+		Sequence:  1,
 		ID:        "g-1",
 		GateID:    "test",
 		WorkerID:  "w-proof",
@@ -41,8 +42,9 @@ func TestLookupReturnsMatchingProof(t *testing.T) {
 
 func TestLookupFailureWinsTimestampTie(t *testing.T) {
 	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", RequirePassed: true}
-	pass := store.GateEvidence{ID: "a", Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: q.TreeHash, CreatedAt: time.Unix(100, 0)}
+	pass := store.GateEvidence{ID: "a", Sequence: 2, Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: q.TreeHash, CreatedAt: time.Unix(100, 0)}
 	fail := pass
+	fail.Sequence = 1
 	fail.ID, fail.ExitCode = "z", 1
 	for _, rows := range [][]store.GateEvidence{{pass, fail}, {fail, pass}} {
 		_, err := Lookup(rows, q)
@@ -55,12 +57,13 @@ func TestLookupFailureWinsTimestampTie(t *testing.T) {
 func TestLookupNeedsEventOrderAtWorkerUpdate(t *testing.T) {
 	now := time.Unix(100, 0)
 	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", NotBefore: now, RequirePassed: true}
-	pass := store.GateEvidence{ID: "g", Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: q.TreeHash, CreatedAt: now}
+	pass := store.GateEvidence{ID: "g", Sequence: 2, Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: q.TreeHash, CreatedAt: now}
 	if _, err := Lookup([]store.GateEvidence{pass}, q); err == nil {
 		t.Fatal("accepted a tied pass without an ordered worker event")
 	}
 	q.Order = EventOrder{edit: 1, gates: map[string]int{pass.ID: 2}}
 	fail := pass
+	fail.Sequence = 1
 	fail.ID, fail.ExitCode = "failed", 1
 	for _, rows := range [][]store.GateEvidence{{pass, fail}, {fail, pass}} {
 		if _, err := Lookup(rows, q); err == nil {
@@ -80,11 +83,12 @@ func TestLookupSeparatesPreEditPassesFromMissingHistory(t *testing.T) {
 	}}
 	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", NotBefore: at, Order: GateOrder(worker), RequirePassed: true}
 	pass := func(id, owner string, when time.Time) store.GateEvidence {
-		return store.GateEvidence{ID: id, WorkerID: owner, Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: q.TreeHash, CreatedAt: when}
+		return store.GateEvidence{ID: id, Sequence: 1, WorkerID: owner, Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: q.TreeHash, CreatedAt: when}
 	}
 	before, tied, after := pass("before", "w", later), pass("tied", "w", at), pass("after", "w", at)
+	after.Sequence = 2
 	unlinked := pass("unlinked", "", at)
-	unlinked.TreeHash = "other"
+	unlinked.Sequence, unlinked.TreeHash = 0, "other"
 	failed := tied
 	failed.ExitCode = 1
 	for _, tc := range []struct {
@@ -116,7 +120,7 @@ func TestLookupSeparatesPreEditPassesFromMissingHistory(t *testing.T) {
 func TestLookupRejectsPassSupersededDuringClockRollback(t *testing.T) {
 	edit := time.Unix(100, 0)
 	at := edit.Add(2 * time.Nanosecond)
-	pass := store.GateEvidence{ID: "pass", WorkerID: "w", Repo: "/repo", GateID: "test", Commit: "abc", TreeHash: "original", CreatedAt: at}
+	pass := store.GateEvidence{ID: "pass", Sequence: 1, WorkerID: "w", Repo: "/repo", GateID: "test", Commit: "abc", TreeHash: "original", CreatedAt: at}
 	for _, tc := range []struct {
 		name string
 		when time.Time
@@ -131,6 +135,7 @@ func TestLookupRejectsPassSupersededDuringClockRollback(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			next := pass
+			next.Sequence = 2
 			next.ID, next.CreatedAt, next.ExitCode, next.TreeHash = "next", tc.when, tc.exit, tc.tree
 			history := []store.Event{
 				{Type: "reported", At: edit},
@@ -150,7 +155,7 @@ func TestLookupRejectsPassSupersededDuringClockRollback(t *testing.T) {
 	}
 }
 
-func TestLookupOrdersLaterPassesByWorkerEvents(t *testing.T) {
+func TestLookupRequiresLedgerOrderEvenWithWorkerEvents(t *testing.T) {
 	at := time.Unix(100, 0)
 	worker := store.Worker{ID: "w", UpdatedAt: at.Add(-time.Hour), Events: []store.Event{
 		{At: at, Type: "quality.gate", WorkerID: "w", EvidenceID: "z"},
@@ -162,33 +167,21 @@ func TestLookupOrdersLaterPassesByWorkerEvents(t *testing.T) {
 	latest.ID, latest.TreeHash = "a", "new"
 	for _, rows := range [][]store.GateEvidence{{old, latest}, {latest, old}} {
 		q.Order = GateOrder(worker)
-		if got, err := Lookup(rows, q); err != nil || got.ID != latest.ID {
-			t.Fatalf("got %q, %v, want latest event %q", got.ID, err, latest.ID)
-		}
-		q.TreeHash = old.TreeHash
 		if _, err := Lookup(rows, q); err == nil {
-			t.Fatal("accepted the earlier matching pass after the source reverted")
-		}
-		q.TreeHash = latest.TreeHash
-		for _, order := range []map[string]int{nil, {old.ID: 1}, {latest.ID: 2}} {
-			q.Order = EventOrder{gates: order}
-			if _, err := Lookup(rows, q); err == nil {
-				t.Fatalf("accepted tied passes with incomplete history %v", order)
-			}
-		}
-		failure := latest
-		failure.ID, failure.ExitCode = "failed", 1
-		if _, err := Lookup(append(rows, failure), q); err == nil || !strings.Contains(err.Error(), "failed with exit code 1") {
-			t.Fatalf("tied failure lost precedence: %v", err)
+			t.Fatal("worker event history alone authorized a legacy pass")
 		}
 		refresh := latest
-		refresh.ID, refresh.CreatedAt = "fresh", at.Add(time.Second)
+		refresh.ID, refresh.Sequence, refresh.CreatedAt = "fresh", 3, at.Add(time.Second)
 		if _, err := Lookup(append(rows, refresh), q); err == nil {
-			t.Fatal("used wall time alone to infer missing legacy order")
+			t.Fatal("used wall time to infer legacy order")
 		}
-		refresh.Sequence = 1
+		rows[0].ObservedBefore, rows[1].ObservedBefore = 2, 4
+		if _, err := Lookup(append(rows, refresh), q); err == nil {
+			t.Fatal("pass predates the first observation of a legacy row")
+		}
+		refresh.Sequence = 4
 		if _, err := Lookup(append(rows, refresh), q); err != nil {
-			t.Fatalf("older ambiguous passes blocked a newer result: %v", err)
+			t.Fatalf("fresh result blocked by superseded evidence: %v", err)
 		}
 		refresh.CreatedAt = at
 		if _, err := Lookup(append(rows, refresh), q); err == nil {
@@ -200,9 +193,9 @@ func TestLookupOrdersLaterPassesByWorkerEvents(t *testing.T) {
 func TestLookupRejectsUnidentifiedOrDifferentSource(t *testing.T) {
 	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", RequirePassed: true}
 	for _, row := range []store.GateEvidence{
-		{GateID: q.GateID, Repo: q.Repo, Commit: q.Head}, // legacy proof without a worktree hash
-		{GateID: q.GateID, Repo: q.Repo, TreeHash: q.TreeHash},
-		{GateID: q.GateID, Repo: "/other", Commit: q.Head, TreeHash: q.TreeHash},
+		{Sequence: 1, GateID: q.GateID, Repo: q.Repo, Commit: q.Head}, // legacy proof without a worktree hash
+		{Sequence: 1, GateID: q.GateID, Repo: q.Repo, TreeHash: q.TreeHash},
+		{Sequence: 1, GateID: q.GateID, Repo: "/other", Commit: q.Head, TreeHash: q.TreeHash},
 	} {
 		if _, err := Lookup([]store.GateEvidence{row}, q); err == nil {
 			t.Fatalf("accepted mismatched proof %+v", row)
@@ -213,6 +206,7 @@ func TestLookupRejectsUnidentifiedOrDifferentSource(t *testing.T) {
 func TestLookupRejectsStaleProof(t *testing.T) {
 	now := time.Date(2026, 6, 27, 19, 25, 0, 0, time.UTC)
 	_, err := Lookup([]store.GateEvidence{{
+		Sequence:  1,
 		ID:        "g-stale",
 		GateID:    "test",
 		Repo:      "/repo",
@@ -236,6 +230,7 @@ func TestLookupRejectsStaleProof(t *testing.T) {
 func TestLookupRejectsCommandMismatch(t *testing.T) {
 	now := time.Date(2026, 6, 27, 19, 30, 0, 0, time.UTC)
 	_, err := Lookup([]store.GateEvidence{{
+		Sequence:  1,
 		ID:        "g-command",
 		GateID:    "test",
 		Repo:      "/repo",
@@ -259,6 +254,7 @@ func TestLookupRejectsCommandMismatch(t *testing.T) {
 func TestLookupRejectsHeadMismatch(t *testing.T) {
 	now := time.Date(2026, 6, 27, 19, 35, 0, 0, time.UTC)
 	_, err := Lookup([]store.GateEvidence{{
+		Sequence:  1,
 		ID:        "g-head",
 		GateID:    "test",
 		Repo:      "/repo",
@@ -276,5 +272,23 @@ func TestLookupRejectsHeadMismatch(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "HEAD mismatch") {
 		t.Fatalf("Lookup() error = %v, want HEAD mismatch", err)
+	}
+}
+
+func TestLookupRejectsUnorderedLegacyEvidence(t *testing.T) {
+	at := time.Unix(100, 0)
+	q := Query{Repo: "/repo", GateID: "vet", Head: "abc", TreeHash: "tree", NotBefore: at, RequirePassed: true}
+	pass := store.GateEvidence{ID: "p", WorkerID: "producer", Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: q.TreeHash, Sequence: 1, CreatedAt: at.Add(2 * time.Nanosecond)}
+	legacy := pass
+	legacy.ID, legacy.Sequence, legacy.CreatedAt = "old", 0, at.Add(time.Nanosecond)
+	fail := legacy
+	fail.ExitCode = 1
+	for _, rows := range [][]store.GateEvidence{{legacy}, {pass, legacy}, {pass, fail}} {
+		for range 2 {
+			if p, err := Lookup(rows, q); err == nil {
+				t.Errorf("reused %s across unordered evidence %v", p.ID, rows)
+			}
+			slices.Reverse(rows)
+		}
 	}
 }

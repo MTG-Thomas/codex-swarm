@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MTG-Thomas/codex-swarm/internal/proofcache"
 	"github.com/MTG-Thomas/codex-swarm/internal/store"
 )
 
@@ -130,16 +131,17 @@ func Derive(input Input) []Item {
 		}
 	}
 
-	latestGates := make(map[string]store.GateEvidence)
-	for _, evidence := range input.GateEvidence {
+	gates := make(map[string]proofcache.History)
+	for i := range input.GateEvidence {
+		evidence := &input.GateEvidence[i]
 		key := strings.Join([]string{evidence.WorkerID, evidence.GateID, evidence.Repo, evidence.Scope}, "\x00")
-		current, ok := latestGates[key]
-		if !ok || evidence.TakesPrecedenceOver(current) {
-			latestGates[key] = evidence
-		}
+		history := gates[key]
+		history.Add(evidence)
+		gates[key] = history
 	}
-	for _, evidence := range latestGates {
-		if evidence.ExitCode == 0 {
+	for _, history := range gates {
+		evidence, err := history.Current()
+		if err != nil || evidence.ExitCode == 0 {
 			continue
 		}
 		worker, hasWorker := workers[evidence.WorkerID]

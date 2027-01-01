@@ -528,11 +528,15 @@ reflects the last work change.
 
 You can record the required gates in sequence for `cs issue report`. Workers
 sharing a checkout use the last result recorded for each gate, including
-results recorded without `--worker`. The ledger preserves recording order
-even if the clock moves backwards. A worker edit invalidates earlier results
-for that worker. A pass must also be timestamped strictly after any failure.
-If older evidence lacks enough history to establish order, rerun the gate
-and record a fresh result.
+results recorded without `--worker`. A worker edit invalidates earlier results
+for that worker. When the ledger records the order of the edit and the pass,
+the pass can follow the edit even if the clock moves backwards. A pass must
+still be timestamped strictly after any failure.
+
+Older clients may write results without a sequence. Those records stay in
+history and block reuse for that gate and checkout. Rerun the command and
+record a fresh result with the current CLI after the older timestamps.
+`cs attention` uses the same failure rule within each worker and scope.
 
 Record each result against the same Git HEAD and worktree contents. The CLI
 hashes tracked and non-ignored untracked files at recording and reporting time.
@@ -541,9 +545,14 @@ outside that set. This repository ignores the `cs` and `csd` binaries at its
 root. Source files in directories with those names still count. Other
 projects use their own Git ignore rules.
 
-Older proofs without a hash and proofs from unverifiable trees (including
-symlink entries or submodules) remain in history but cannot satisfy a gate.
-Rerun the checks on a verifiable tree and record fresh results.
+Relative symlinks must resolve to paths covered by the same checkout’s file
+list. The digest includes the link text and the visible target contents.
+External, ignored, missing or cyclic targets block verification. Initialized
+submodules contribute their checked-out HEAD and their own tracked and
+visible untracked files. The CLI never initializes or fetches submodules.
+It checks at most 128 worktrees including the root, eight submodule levels
+and 32 link hops. Older proofs without a hash and results from unverifiable
+trees cannot satisfy a gate.
 
 ### Preserve coordination decisions
 

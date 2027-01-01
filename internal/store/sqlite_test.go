@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -250,4 +251,87 @@ func TestWriteStateDeletesLastRecordOfKind(t *testing.T) {
 	if len(claims) != 0 {
 		t.Fatalf("ListClaims() = %#v, want empty", claims)
 	}
+}
+
+func TestPrivateStatePreservesGateOrder(t *testing.T) {
+	st := NewJSONStore(filepath.Join(t.TempDir(), "state.db"))
+	if err := st.SaveGateEvidence(GateEvidence{ID: "one"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveWorker(Worker{ID: "w", UpdatedAt: time.Unix(100, 0).UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.withStateLock(func() error {
+		state, err := st.read()
+		if err != nil {
+			return err
+		}
+		return st.write(state)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveGateEvidence(GateEvidence{ID: "two"}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := st.GetWorker("w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.ListGateEvidence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.GateCutoff != 1 || len(rows) != 2 || rows[0].Sequence == rows[1].Sequence {
+		t.Fatalf("after rewrite cutoff=%d records=%+v", w.GateCutoff, rows)
+	}
+}
+
+func TestOldWritersShareGateBoundary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Pre-existing mixed database with no triggers or reliable wall clock.
+	exec(`CREATE TABLE records(kind TEXT,id TEXT,payload BLOB,updated_at TEXT,PRIMARY KEY(kind,id))`)
+	exec(`INSERT INTO records VALUES ('gate_sequence','singleton','7',''),('gate_evidence','old','{"id":"old"}',''),
+		('worker','w','{"id":"w"}','')`)
+	st := NewJSONStore(path)
+	check := func(before int64, known bool, cutoff int64) {
+		t.Helper()
+		w, err := st.GetWorker("w")
+		if err != nil || w.GateCutoffKnown != known || w.GateCutoff != cutoff {
+			t.Fatalf("worker cutoff = %d known=%v, %v", w.GateCutoff, w.GateCutoffKnown, err)
+		}
+		rows, err := st.ListGateEvidence()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if row.ID == "old" && row.Sequence == 0 && row.ObservedBefore == before {
+				return
+			}
+		}
+		t.Fatalf("want unmodified legacy row with bound %d, got %+v", before, rows)
+	}
+	check(0, false, 0)
+	if err := st.SaveGateEvidence(GateEvidence{ID: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	check(8, false, 0)
+	exec(`UPDATE records SET payload='{"id":"old","exit_code":1}' WHERE kind='gate_evidence' AND id='old'`)
+	exec(`UPDATE records SET payload='{"id":"w","report":"edited"}' WHERE kind='worker'`)
+	check(9, true, 8)
+	if err := st.SaveGateEvidence(GateEvidence{ID: "rerun"}); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE records SET payload='{"id":"w","report":"edited","events":[{"type":"quality.gate"}]}' WHERE kind='worker'`)
+	check(9, true, 8)
 }
