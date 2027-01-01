@@ -350,10 +350,8 @@ func countDashboardIssues(rows []issueDashboardRow) int {
 }
 
 func workerIsStale(worker store.Worker, now time.Time) bool {
-	if worker.UpdatedAt.IsZero() {
-		return false
-	}
-	return now.Sub(worker.UpdatedAt.UTC()) > 24*time.Hour
+	at := worker.LastActivity()
+	return !at.IsZero() && now.Sub(at) > 24*time.Hour
 }
 
 func issueDashboardNext(worker store.Worker, stale bool) string {

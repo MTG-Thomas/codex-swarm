@@ -692,22 +692,12 @@ func TestIssueReportPostsWorkerReportWithFakeGH(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("save worker: %v", err)
 	}
-	if err := store.NewJSONStore(state).SaveGateEvidence(store.GateEvidence{
-		ID:        "g-test",
-		GateID:    "test",
-		WorkerID:  "w-1",
-		Repo:      repo,
-		Scope:     "repo",
-		Command:   "go test ./...",
-		ExitCode:  0,
-		Output:    "ok ./...",
-		Commit:    gitHead(t, repo),
-		CreatedAt: now.Add(time.Minute),
-	}); err != nil {
-		t.Fatalf("save gate evidence: %v", err)
-	}
 	var out bytes.Buffer
 	c := cli{out: &out, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+	now = now.Add(time.Minute)
+	if err := c.run([]string{"gate", "record", "--state", state, "--repo", repo, "--worker", "w-1", "--gate", "test", "--exit-code", "0"}); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := c.run([]string{"issue", "report", "--state", state, "--issue", issue, "--worker", "w-1"}); err != nil {
 		t.Fatalf("issue report error = %v", err)
@@ -779,6 +769,47 @@ func TestIssueReportKeepsSequentialGatesFreshUntilWorkerChanges(t *testing.T) {
 	}
 	if got := readFakeGHState(t, ghStatePath); len(got.Calls) != 1 || len(got.Comments) != 1 {
 		t.Fatalf("fake GitHub calls = %v, comments = %d, want one report", got.Calls, len(got.Comments))
+	}
+}
+
+func TestIssueReportRejectsMixedWorktreeProofs(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.db")
+	gh := installFakeGH(t, fakeGHState{})
+	repo := initCLITestRepo(t)
+	issue := "owner/repo#42"
+	now := time.Date(2026, 6, 27, 12, 0, 0, 0, time.UTC)
+	saveIssueReportWorker(t, state, issue, repo, now)
+	c := cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+	record := func(id string) {
+		t.Helper()
+		now = now.Add(time.Minute)
+		if err := c.run([]string{"gate", "record", "--state", state, "--repo", repo, "--worker", "w-report", "--gate", id, "--command", id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report := []string{"issue", "report", "--state", state, "--issue", issue, "--worker", "w-report", "--gate", "test,vet"}
+	record("test")
+	for _, path := range []string{"README.md", "new.go"} {
+		if err := os.WriteFile(filepath.Join(repo, path), []byte("changed\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		record("vet")
+		if err := c.run(report); err == nil || !strings.Contains(err.Error(), "worktree mismatch") {
+			t.Fatalf("report after editing %s = %v, want worktree mismatch", path, err)
+		}
+		record("test")
+	}
+	if got := readFakeGHState(t, gh); len(got.Calls) != 0 {
+		t.Fatalf("mixed proofs reached GitHub: %v", got.Calls)
+	}
+	if err := c.run(report); err != nil {
+		t.Fatalf("report after refreshing all gates on unchanged work: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "new.go"), []byte("another\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.run(report); err == nil || !strings.Contains(err.Error(), "worktree mismatch") {
+		t.Fatalf("report after a same-size edit to an already dirty tree = %v", err)
 	}
 }
 

@@ -19,12 +19,14 @@ func TestLookupReturnsMatchingProof(t *testing.T) {
 		ExitCode:  0,
 		Output:    "ok ./...",
 		Commit:    "abc123",
+		TreeHash:  "digest",
 		CreatedAt: now,
 	}}, Query{
 		Repo:          "/repo",
 		GateID:        "test",
 		Command:       "go test ./...",
 		Head:          "abc123",
+		TreeHash:      "digest",
 		NotBefore:     now.Add(-time.Minute),
 		RequirePassed: true,
 	})
@@ -33,6 +35,32 @@ func TestLookupReturnsMatchingProof(t *testing.T) {
 	}
 	if proof.ID != "g-1" || proof.WorkerID != "w-proof" || proof.Output != "ok ./..." {
 		t.Fatalf("proof = %#v, want cached proof with provenance and output", proof)
+	}
+}
+
+func TestLookupFailureWinsTimestampTie(t *testing.T) {
+	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", RequirePassed: true}
+	pass := store.GateEvidence{ID: "a", Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: q.TreeHash, CreatedAt: time.Unix(100, 0)}
+	fail := pass
+	fail.ID, fail.ExitCode = "z", 1
+	for _, rows := range [][]store.GateEvidence{{pass, fail}, {fail, pass}} {
+		_, err := Lookup(rows, q)
+		if err == nil || !strings.Contains(err.Error(), "failed with exit code 1") {
+			t.Fatalf("Lookup(%v) = %v, want failure", rows, err)
+		}
+	}
+}
+
+func TestLookupRejectsUnidentifiedOrDifferentSource(t *testing.T) {
+	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", RequirePassed: true}
+	for _, row := range []store.GateEvidence{
+		{GateID: q.GateID, Repo: q.Repo, Commit: q.Head}, // legacy proof without a worktree hash
+		{GateID: q.GateID, Repo: q.Repo, TreeHash: q.TreeHash},
+		{GateID: q.GateID, Repo: "/other", Commit: q.Head, TreeHash: q.TreeHash},
+	} {
+		if _, err := Lookup([]store.GateEvidence{row}, q); err == nil {
+			t.Fatalf("accepted mismatched proof %+v", row)
+		}
 	}
 }
 

@@ -224,13 +224,17 @@ func requireFreshGateEvidence(st *store.JSONStore, worker store.Worker, required
 	if err != nil {
 		return err
 	}
-	head := bestEffortGitCommit(repoRoot)
+	head, digest, err := proofcache.Source(context.Background(), repoRoot)
+	if err != nil {
+		return fmt.Errorf("cannot verify gate evidence for worker %s in %s: %w", worker.ID, repoRoot, err)
+	}
 	for _, gate := range required {
 		_, err := proofcache.Lookup(evidence, proofcache.Query{
 			Repo:          repoRoot,
 			GateID:        strings.TrimSpace(gate.ID),
 			Command:       strings.TrimSpace(gate.Command),
 			Head:          head,
+			TreeHash:      digest,
 			NotBefore:     worker.UpdatedAt,
 			RequirePassed: true,
 		})

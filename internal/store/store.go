@@ -76,6 +76,18 @@ type Worker struct {
 	Events           []Event               `json:"events,omitempty"`
 }
 
+// LastActivity includes gate records for cleanup without moving the proof
+// cutoff in UpdatedAt. Older workers may have no events.
+func (w Worker) LastActivity() time.Time {
+	at := w.UpdatedAt
+	for _, event := range w.Events {
+		if event.Type == "quality.gate" && event.At.After(at) {
+			at = event.At
+		}
+	}
+	return at
+}
+
 // RuntimeOwner identifies which process owns a worker's live app-server
 // connection. An external owner requires Codex-hosted native steering; cs-owned
 // workers consume their durable queue over the connection cs already owns.
@@ -419,7 +431,17 @@ type GateEvidence struct {
 	ExitCode  int       `json:"exit_code"`
 	Output    string    `json:"output,omitempty"`
 	Commit    string    `json:"commit,omitempty"`
+	TreeHash  string    `json:"tree_hash,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// TakesPrecedenceOver orders gate results newest first. A pass must be
+// strictly newer to supersede a failure.
+func (g GateEvidence) TakesPrecedenceOver(other GateEvidence) bool {
+	if g.CreatedAt.Equal(other.CreatedAt) {
+		return g.ExitCode != 0 && other.ExitCode == 0
+	}
+	return g.CreatedAt.After(other.CreatedAt)
 }
 
 // DecisionEvidence is a bounded reference to evidence used by a decision.

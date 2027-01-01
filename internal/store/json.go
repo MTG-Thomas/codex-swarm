@@ -371,7 +371,7 @@ func (s *JSONStore) ListGateEvidence() ([]GateEvidence, error) {
 			return err
 		}
 		sort.Slice(evidence, func(i, j int) bool {
-			return evidence[i].CreatedAt.After(evidence[j].CreatedAt)
+			return evidence[i].TakesPrecedenceOver(evidence[j])
 		})
 		return nil
 	})

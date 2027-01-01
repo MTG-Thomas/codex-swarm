@@ -509,10 +509,17 @@ cs gate record --repo . --worker <worker-id> --gate test `
 ```
 
 Recorded evidence includes the command, result, commit, timestamp, and worker.
-Recording a gate does not run the command for you. With `--worker`, it appends a
-timestamped `quality.gate` event without changing the worker's update time.
-You can record the required gates in sequence for `cs issue report`. A later
-worker update makes earlier results stale.
+Recording a gate does not run the command for you. With `--worker`, each
+`quality.gate` event counts as activity for stale-worker and claim cleanup.
+You can record the required gates in sequence for `cs issue report`. A worker
+edit invalidates earlier results. A failure wins over a pass at the same time.
+
+Record each result against the same Git HEAD and worktree contents. The CLI
+hashes tracked and non-ignored untracked files at recording and reporting time.
+Keep build outputs outside that set. Older proofs without a hash and proofs
+from unverifiable trees (including symlinks or submodules) remain in history
+but cannot satisfy a gate. Rerun the checks on a verifiable tree and record
+fresh results.
 
 ### Preserve coordination decisions
 

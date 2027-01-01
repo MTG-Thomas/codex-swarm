@@ -16,6 +16,7 @@ type Query struct {
 	GateID        string
 	Command       string
 	Head          string
+	TreeHash      string
 	NotBefore     time.Time
 	RequirePassed bool
 }
@@ -26,28 +27,35 @@ func Lookup(evidence []store.GateEvidence, query Query) (store.GateEvidence, err
 	if gateID == "" {
 		return store.GateEvidence{}, fmt.Errorf("gate id is required")
 	}
-	for _, candidate := range evidence {
-		if strings.TrimSpace(candidate.GateID) != gateID {
+	var candidate *store.GateEvidence
+	for i := range evidence {
+		row := &evidence[i]
+		if strings.TrimSpace(row.GateID) != gateID || row.Repo == "" || !samePath(row.Repo, query.Repo) {
 			continue
 		}
-		if candidate.Repo != "" && !samePath(candidate.Repo, query.Repo) {
-			continue
+		if candidate == nil || row.TakesPrecedenceOver(*candidate) {
+			candidate = row
 		}
-		if command := strings.TrimSpace(query.Command); command != "" && strings.TrimSpace(candidate.Command) != command {
-			return store.GateEvidence{}, fmt.Errorf("command mismatch: cached %q does not match required %q", strings.TrimSpace(candidate.Command), command)
-		}
-		if head := strings.TrimSpace(query.Head); head != "" && strings.TrimSpace(candidate.Commit) != "" && strings.TrimSpace(candidate.Commit) != head {
-			return store.GateEvidence{}, fmt.Errorf("HEAD mismatch: cached %s does not match current %s", strings.TrimSpace(candidate.Commit), head)
-		}
-		if !query.NotBefore.IsZero() && candidate.CreatedAt.Before(query.NotBefore) {
-			return store.GateEvidence{}, fmt.Errorf("stale evidence: cached %s is older than required %s", candidate.CreatedAt.Format(time.RFC3339), query.NotBefore.Format(time.RFC3339))
-		}
-		if query.RequirePassed && candidate.ExitCode != 0 {
-			return store.GateEvidence{}, fmt.Errorf("cached command failed with exit code %d", candidate.ExitCode)
-		}
-		return candidate, nil
 	}
-	return store.GateEvidence{}, fmt.Errorf("missing evidence")
+	if candidate == nil {
+		return store.GateEvidence{}, fmt.Errorf("missing evidence")
+	}
+	if command := strings.TrimSpace(query.Command); command != "" && strings.TrimSpace(candidate.Command) != command {
+		return store.GateEvidence{}, fmt.Errorf("command mismatch: cached %q does not match required %q", strings.TrimSpace(candidate.Command), command)
+	}
+	if head := strings.TrimSpace(query.Head); strings.TrimSpace(candidate.Commit) != head {
+		return store.GateEvidence{}, fmt.Errorf("HEAD mismatch: cached %s does not match current %s", strings.TrimSpace(candidate.Commit), head)
+	}
+	if !query.NotBefore.IsZero() && candidate.CreatedAt.Before(query.NotBefore) {
+		return store.GateEvidence{}, fmt.Errorf("stale evidence: cached %s is older than required %s", candidate.CreatedAt.Format(time.RFC3339), query.NotBefore.Format(time.RFC3339))
+	}
+	if query.RequirePassed && candidate.ExitCode != 0 {
+		return store.GateEvidence{}, fmt.Errorf("cached command failed with exit code %d", candidate.ExitCode)
+	}
+	if strings.TrimSpace(query.Head) == "" || candidate.TreeHash == "" || candidate.TreeHash != query.TreeHash {
+		return store.GateEvidence{}, fmt.Errorf("worktree mismatch: source changed or identity unavailable")
+	}
+	return *candidate, nil
 }
 
 func samePath(a, b string) bool {

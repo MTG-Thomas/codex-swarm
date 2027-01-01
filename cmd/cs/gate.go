@@ -1,13 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/MTG-Thomas/codex-swarm/internal/proofcache"
 	"github.com/MTG-Thomas/codex-swarm/internal/repohints"
 	"github.com/MTG-Thomas/codex-swarm/internal/store"
 )
@@ -91,11 +92,6 @@ func (c cli) gateRecord(args []string) error {
 	if recordScope == "" && resolvedGate != nil {
 		recordScope = strings.TrimSpace(resolvedGate.Scope)
 	}
-	recordCommit := strings.TrimSpace(*commit)
-	if recordCommit == "" {
-		recordCommit = bestEffortGitCommit(repoRoot)
-	}
-
 	now := c.now().UTC()
 	evidenceID, err := newGateEvidenceID(now)
 	if err != nil {
@@ -111,6 +107,14 @@ func (c cli) gateRecord(args []string) error {
 			return err
 		}
 	}
+	head, digest, sourceErr := proofcache.Source(context.Background(), repoRoot)
+	recordCommit := strings.TrimSpace(*commit)
+	if recordCommit == "" {
+		recordCommit = head
+	} else if recordCommit != head {
+		digest = ""
+		sourceErr = errors.New("specified commit differs from HEAD")
+	}
 	evidence := store.GateEvidence{
 		ID:        evidenceID,
 		GateID:    strings.TrimSpace(*gateID),
@@ -121,6 +125,7 @@ func (c cli) gateRecord(args []string) error {
 		ExitCode:  *exitCode,
 		Output:    strings.TrimSpace(*output),
 		Commit:    recordCommit,
+		TreeHash:  digest,
 		CreatedAt: now,
 	}
 	if err := s.SaveGateEvidence(evidence); err != nil {
@@ -141,6 +146,9 @@ func (c cli) gateRecord(args []string) error {
 		}
 	}
 
+	if sourceErr != nil {
+		fmt.Fprintf(c.err, "gate %s recorded for %s but cannot be reused: %v\n", evidence.GateID, repoRoot, sourceErr)
+	}
 	fmt.Fprintf(c.out, "gate evidence %s gate=%s exit=%d repo=%s\n", evidence.ID, evidence.GateID, evidence.ExitCode, evidence.Repo)
 	if evidence.Commit != "" {
 		fmt.Fprintf(c.out, "commit=%s\n", evidence.Commit)
@@ -164,15 +172,6 @@ func resolveQualityGate(repoRoot, id string) (*repohints.QualityGate, error) {
 		}
 	}
 	return nil, nil
-}
-
-func bestEffortGitCommit(repoRoot string) string {
-	cmd := exec.Command("git", "-C", repoRoot, "rev-parse", "HEAD")
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
 }
 
 func newGateEvidenceID(now time.Time) (string, error) {
