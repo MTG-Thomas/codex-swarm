@@ -30,9 +30,10 @@ func TestCodexTaskCollectionRoutesAndClientRoundTrip(t *testing.T) {
 	for i := range second {
 		second[i] = protocol.CodexTaskHostObservation{ThreadID: fmt.Sprintf("thread-%02d", i+50), Status: "idle", Unread: i == 24}
 	}
+	const cursor = " \t\n "
 	page, err := client.AddCodexTaskCollectionPage(context.Background(), protocol.CodexTaskCollectionPageRequest{
 		HostID: "desktop", ObservationID: "heartbeat-1", ObservedAt: now,
-		Page: 1, NextCursor: "page-2", Tasks: first,
+		Page: 1, NextCursor: cursor, Tasks: first,
 	})
 	if err != nil || page.Tasks != 50 || page.Replayed {
 		t.Fatalf("page 1 result=%#v err=%v", page, err)
@@ -41,15 +42,22 @@ func TestCodexTaskCollectionRoutesAndClientRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if progress.Pages != 1 || progress.Tasks != 50 || progress.NextPage != 2 || progress.NextCursor != "page-2" {
+	if progress.Pages != 1 || progress.Tasks != 50 || progress.NextPage != 2 || progress.NextCursor != cursor {
 		t.Fatalf("progress = %#v", progress)
 	}
 	_, err = client.AddCodexTaskCollectionPage(context.Background(), protocol.CodexTaskCollectionPageRequest{
 		HostID: "desktop", ObservationID: "heartbeat-1", ObservedAt: now.Add(time.Minute),
-		Page: 2, Cursor: "page-2", Tasks: second,
+		Page: progress.NextPage, Cursor: progress.NextCursor, Tasks: second,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	progress, err = client.CodexTaskCollectionStatus(context.Background(), "desktop", "heartbeat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progress.Pages != 2 || progress.NextPage != 0 || progress.NextCursor != "" || progress.FinalizedAt != nil {
+		t.Fatalf("terminal page awaiting finish = %#v", progress)
 	}
 	finished, err := client.FinishCodexTaskCollection(context.Background(), protocol.CodexTaskCollectionFinishRequest{
 		HostID: "desktop", ObservationID: "heartbeat-1", Coverage: store.CodexTaskCoverageWindow,

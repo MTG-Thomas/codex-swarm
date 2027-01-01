@@ -259,6 +259,8 @@ func TestWaitTurnCompletedSteersQueuedDeliveryOnExistingConnection(t *testing.T)
 		if scanner.Scan() {
 			written <- scanner.Text()
 		}
+		// This peer accepts one request. Fail any extra write instead of blocking.
+		_ = requestReader.Close()
 		_, _ = responseWriter.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"turnId":"turn-1"}}` + "\n"))
 		_, _ = responseWriter.Write([]byte(`{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}` + "\n"))
 	}()
@@ -267,6 +269,9 @@ func TestWaitTurnCompletedSteersQueuedDeliveryOnExistingConnection(t *testing.T)
 	result, err := client.WaitTurnCompletedWithSteering(context.Background(), "thread-1", "turn-1", CompletionPolicy{}, SteeringPolicy{
 		PollInterval: time.Millisecond,
 		Source: func(context.Context) ([]SteerDelivery, error) {
+			if acknowledged != "" {
+				return nil, nil
+			}
 			return []SteerDelivery{{ID: "delivery-1", Text: "peer conflict warning"}}, nil
 		},
 		Acknowledge: func(id string, err error) {
@@ -278,7 +283,7 @@ func TestWaitTurnCompletedSteersQueuedDeliveryOnExistingConnection(t *testing.T)
 	if err != nil {
 		t.Fatalf("WaitTurnCompletedWithSteering() error = %v", err)
 	}
-	if result.Turn.Status != "completed" || acknowledged != "delivery-1" {
+	if result.Turn.Status != "completed" || acknowledged != "delivery-1" || result.Warning != "" {
 		t.Fatalf("completion=%#v acknowledged=%q", result, acknowledged)
 	}
 	request := <-written
