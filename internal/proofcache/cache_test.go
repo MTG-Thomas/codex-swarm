@@ -51,6 +51,23 @@ func TestLookupFailureWinsTimestampTie(t *testing.T) {
 	}
 }
 
+func TestLookupNeedsEventOrderAtWorkerUpdate(t *testing.T) {
+	now := time.Unix(100, 0)
+	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", NotBefore: now, RequirePassed: true}
+	pass := store.GateEvidence{ID: "g", Repo: q.Repo, GateID: q.GateID, Commit: q.Head, TreeHash: q.TreeHash, CreatedAt: now}
+	if _, err := Lookup([]store.GateEvidence{pass}, q); err == nil {
+		t.Fatal("accepted a tied pass without an ordered worker event")
+	}
+	q.AfterUpdate = map[string]int{pass.ID: 2}
+	fail := pass
+	fail.ID, fail.ExitCode = "failed", 1
+	for _, rows := range [][]store.GateEvidence{{pass, fail}, {fail, pass}} {
+		if _, err := Lookup(rows, q); err == nil {
+			t.Fatal("a worker event allowed a pass to override a tied failure")
+		}
+	}
+}
+
 func TestLookupRejectsUnidentifiedOrDifferentSource(t *testing.T) {
 	q := Query{Repo: "/repo", GateID: "test", Head: "abc", TreeHash: "tree", RequirePassed: true}
 	for _, row := range []store.GateEvidence{

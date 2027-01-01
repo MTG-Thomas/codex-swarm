@@ -1292,7 +1292,11 @@ func TestCLIGateListAndRecord(t *testing.T) {
 		t.Fatalf("gate record error = %v", err)
 	}
 	got = out.String()
-	if !strings.Contains(got, "gate evidence g-20260627-150000-") || !strings.Contains(got, "gate=test exit=0 repo="+repo) || !strings.Contains(got, "commit=") {
+	resolved, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "gate evidence g-20260627-150000-") || !strings.Contains(got, "gate=test exit=0 repo="+resolved) || !strings.Contains(got, "commit=") {
 		t.Fatalf("gate record output = %q", got)
 	}
 

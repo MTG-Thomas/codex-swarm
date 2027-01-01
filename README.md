@@ -504,20 +504,29 @@ Repositories can advertise commands and quality gates in
 ```powershell
 cs repo hints --repo .
 cs gate list --repo .
-cs gate record --repo . --worker <worker-id> --gate test `
+cs gate record --worker <worker-id> --gate test `
   --exit-code 0 --output "go test ./... passed"
 ```
+
+Run each command in the worker's checkout before recording its result.
+With `--worker`, recording and reporting use the confirmed managed or host
+worktree, falling back to the project root only for workers without one.
+An explicit `--repo` must point to the same directory. Directory aliases
+resolve to one checkout. The default gate list includes both checkout and
+project requirements. Conflicting commands for one gate ID block reuse.
 
 Recorded evidence includes the command, result, commit, timestamp, and worker.
 Recording a gate does not run the command for you. With `--worker`, each
 `quality.gate` event counts as activity for stale-worker and claim cleanup.
 You can record the required gates in sequence for `cs issue report`. A worker
-edit invalidates earlier results. A failure wins over a pass at the same time.
+edit invalidates earlier results. At the same timestamp, a failure wins over
+a pass, and a pass must follow the worker edit in the event log.
 
 Record each result against the same Git HEAD and worktree contents. The CLI
 hashes tracked and non-ignored untracked files at recording and reporting time.
-Keep build outputs outside that set. Older proofs without a hash and proofs
-from unverifiable trees (including symlinks or submodules) remain in history
+Staging unchanged files or deletions preserves the digest. Keep build outputs
+outside that set. Older proofs without a hash and proofs from unverifiable
+trees (including symlink entries or submodules) remain in history
 but cannot satisfy a gate. Rerun the checks on a verifiable tree and record
 fresh results.
 

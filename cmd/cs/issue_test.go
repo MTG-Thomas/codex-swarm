@@ -805,11 +805,173 @@ func TestIssueReportRejectsMixedWorktreeProofs(t *testing.T) {
 	if err := c.run(report); err != nil {
 		t.Fatalf("report after refreshing all gates on unchanged work: %v", err)
 	}
+	runCLITestGit(t, repo, "add", "new.go")
+	if err := c.run(report); err != nil {
+		t.Fatalf("staging an unchanged file reordered the digest: %v", err)
+	}
+	if err := os.Remove(filepath.Join(repo, "README.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.run(report); err == nil || !strings.Contains(err.Error(), "worktree mismatch") {
+		t.Fatalf("report with pre-deletion proof = %v", err)
+	}
+	record("test")
+	record("vet")
+	if err := c.run(report); err != nil {
+		t.Fatalf("report after refreshing on an unstaged deletion: %v", err)
+	}
+	runCLITestGit(t, repo, "add", "-u")
+	if err := c.run(report); err != nil {
+		t.Fatalf("staging a deletion changed the digest: %v", err)
+	}
 	if err := os.WriteFile(filepath.Join(repo, "new.go"), []byte("another\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.run(report); err == nil || !strings.Contains(err.Error(), "worktree mismatch") {
 		t.Fatalf("report after a same-size edit to an already dirty tree = %v", err)
+	}
+}
+
+func TestIssueReportUsesWorkerCheckout(t *testing.T) {
+	repo := initCLITestRepo(t)
+	writeRepoHintsWithQualityGate(t, repo)
+	runCLITestGit(t, repo, "add", ".")
+	runCLITestGit(t, repo, "commit", "-m", "configure gate")
+	worktree := filepath.Join(t.TempDir(), "linked")
+	runCLITestGit(t, repo, "worktree", "add", "--detach", worktree, "HEAD")
+	for _, event := range []string{"worktree.created", "native.task.bound"} {
+		t.Run(event, func(t *testing.T) {
+			gh := installFakeGH(t, fakeGHState{})
+			state := filepath.Join(t.TempDir(), "state.db")
+			now := time.Date(2026, 6, 27, 12, 0, 0, 0, time.UTC)
+			issue := "owner/repo#42"
+			saveIssueReportWorker(t, state, issue, repo, now)
+			st := store.NewJSONStore(state)
+			if _, err := st.UpdateWorker("w-report", func(w *store.Worker) error {
+				w.Worktree = worktree
+				if event == "native.task.bound" {
+					w.TaskEnvironment = store.NativeTaskEnvironmentWorktree
+				}
+				w.Events = append(w.Events, store.Event{At: now, Type: event})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			c := cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+			record := func(args ...string) error {
+				now = now.Add(time.Minute)
+				return c.run(append([]string{"gate", "record", "--state", state, "--gate", "test"}, args...))
+			}
+			report := []string{"issue", "report", "--state", state, "--worker", "w-report", "--issue", issue}
+			if err := record("--repo", repo); err != nil {
+				t.Fatal(err)
+			}
+			if err := record("--worker", "w-report", "--repo", repo); err == nil {
+				t.Fatal("accepted the project root as the worker checkout")
+			}
+			if err := record("--worker", "w-report", "--repo", worktree, "--exit-code", "1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.run(report); err == nil || !strings.Contains(err.Error(), "cached command failed") {
+				t.Fatalf("project pass hid worker failure: %v", err)
+			}
+			if err := record("--worker", "w-report"); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.run(report); err != nil {
+				t.Fatalf("worker checkout pass: %v", err)
+			}
+			if got := readFakeGHState(t, gh); len(got.Calls) != 1 {
+				t.Fatalf("GitHub calls = %v, want one report", got.Calls)
+			}
+		})
+	}
+}
+
+func TestQualityGatesPreserveProjectRequirements(t *testing.T) {
+	project, checkout := t.TempDir(), t.TempDir()
+	writeRepoHintsWithQualityGate(t, project)
+	path := filepath.Join(checkout, "codex-swarm.hints.json")
+	if err := os.WriteFile(path, []byte(`{"quality_gates":[{"id":"vet","command":"go vet ./..."}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gates, err := qualityGates(checkout, project, nil)
+	if err != nil || len(gates) != 2 || gates[0].ID != "vet" || gates[1].ID != "test" {
+		t.Fatalf("expected both checkout and project gates, got %v, %v", gates, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"quality_gates":[{"id":"test","command":"go test ."}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := qualityGates(checkout, project, nil); err == nil {
+		t.Fatal("accepted conflicting commands for the same required gate")
+	}
+}
+
+func TestIssueReportRespectsNewerGateThroughCheckoutAlias(t *testing.T) {
+	repo := initCLITestRepo(t)
+	writeRepoHintsWithQualityGate(t, repo)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(repo, alias); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows runner cannot create a test symlink: %v", err)
+		}
+		t.Fatal(err)
+	}
+	gh := installFakeGH(t, fakeGHState{})
+	state := filepath.Join(t.TempDir(), "state.db")
+	now := time.Date(2026, 6, 27, 12, 0, 0, 0, time.UTC)
+	issue := "owner/repo#42"
+	saveIssueReportWorker(t, state, issue, repo, now)
+	c := cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+	record := func(path, code string) {
+		t.Helper()
+		now = now.Add(time.Minute)
+		if err := c.run([]string{"gate", "record", "--state", state, "--repo", path, "--worker", "w-report", "--gate", "test", "--exit-code", code}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(repo, "0")
+	record(alias, "1")
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	report := []string{"issue", "report", "--state", state, "--worker", "w-report", "--issue", issue}
+	if err := c.run(report); err == nil || !strings.Contains(err.Error(), "cached command failed") {
+		t.Fatalf("later failure under alias was lost: %v", err)
+	}
+	if got := readFakeGHState(t, gh); len(got.Calls) != 0 {
+		t.Fatalf("unexpected GitHub calls = %v", got.Calls)
+	}
+}
+
+func TestIssueReportOrdersWorkerAndGateAtSameTime(t *testing.T) {
+	repo := initCLITestRepo(t)
+	writeRepoHintsWithQualityGate(t, repo)
+	gh := installFakeGH(t, fakeGHState{})
+	state := filepath.Join(t.TempDir(), "state.db")
+	now := time.Date(2026, 6, 27, 12, 0, 0, 0, time.UTC)
+	issue := "owner/repo#42"
+	saveIssueReportWorker(t, state, issue, repo, now.Add(-time.Hour))
+	c := cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+	record := []string{"gate", "record", "--state", state, "--repo", repo, "--worker", "w-report", "--gate", "test"}
+	report := []string{"issue", "report", "--state", state, "--worker", "w-report", "--issue", issue}
+	if err := c.run(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.run([]string{"report", "--state", state, "--note", "revised", "w-report", "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.run(report); err == nil || !strings.Contains(err.Error(), "stale evidence") {
+		t.Fatalf("earlier gate at same timestamp: %v", err)
+	}
+	if err := c.run(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.run(report); err != nil {
+		t.Fatalf("later gate at same timestamp: %v", err)
+	}
+	if got := readFakeGHState(t, gh); len(got.Calls) != 1 {
+		t.Fatalf("GitHub calls = %v, want only the later pass", got.Calls)
 	}
 }
 
@@ -828,7 +990,11 @@ func TestIssueReportRejectsMissingGateEvidenceBeforeGitHubMutation(t *testing.T)
 	if err == nil {
 		t.Fatal("issue report error = nil, want missing gate rejection")
 	}
-	if !strings.Contains(err.Error(), "quality gate test proof cache miss: missing evidence") || !strings.Contains(err.Error(), "cs gate record --repo "+repo+" --worker w-report --gate test") {
+	resolved, resolveErr := filepath.EvalSymlinks(repo)
+	if resolveErr != nil {
+		t.Fatal(resolveErr)
+	}
+	if !strings.Contains(err.Error(), "quality gate test proof cache miss: missing evidence") || !strings.Contains(err.Error(), "cs gate record --repo "+resolved+" --worker w-report --gate test") {
 		t.Fatalf("issue report error = %v", err)
 	}
 	got := readFakeGHState(t, ghStatePath)

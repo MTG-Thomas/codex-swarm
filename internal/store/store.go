@@ -252,14 +252,15 @@ func workerStatusFromLifecycle(lc lifecycle.Lifecycle) WorkerStatus {
 
 // Event records one durable swarm timeline entry.
 type Event struct {
-	At        time.Time `json:"at"`
-	Type      string    `json:"type"`
-	Message   string    `json:"message"`
-	From      string    `json:"from,omitempty"`
-	To        string    `json:"to,omitempty"`
-	Issue     string    `json:"issue,omitempty"`
-	WorkerID  string    `json:"worker,omitempty"`
-	RequestID string    `json:"request_id,omitempty"`
+	At         time.Time `json:"at"`
+	Type       string    `json:"type"`
+	Message    string    `json:"message"`
+	From       string    `json:"from,omitempty"`
+	To         string    `json:"to,omitempty"`
+	Issue      string    `json:"issue,omitempty"`
+	WorkerID   string    `json:"worker,omitempty"`
+	RequestID  string    `json:"request_id,omitempty"`
+	EvidenceID string    `json:"evidence_id,omitempty"`
 }
 
 // MessageKind is the intentionally small coordination vocabulary.

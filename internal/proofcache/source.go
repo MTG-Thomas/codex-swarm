@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 )
 
@@ -33,19 +35,28 @@ func Source(ctx context.Context, repo string) (head, digest string, err error) {
 	}
 	defer root.Close()
 	h := sha256.New()
-	for path := range bytes.SplitSeq(paths, []byte{0}) {
+	// Git lists untracked files separately. Staging a file must not move
+	// its bytes within the digest.
+	names := bytes.Split(paths, []byte{0})
+	slices.SortFunc(names, bytes.Compare)
+	buf := make([]byte, 32*1024)
+	for _, path := range names {
 		if len(path) == 0 {
 			continue
 		}
-		if err := hashFile(root, string(path), h); err != nil {
+		if err := hashFile(root, string(path), h, buf); err != nil {
 			return head, "", fmt.Errorf("identify worktree file %q: %w", path, err)
 		}
 	}
 	return head, fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
-func hashFile(root *os.Root, name string, dst io.Writer) error {
+func hashFile(root *os.Root, name string, dst io.Writer, buf []byte) error {
 	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		// An unstaged deletion is still in the index but absent on disk.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -60,7 +71,8 @@ func hashFile(root *os.Root, name string, dst io.Writer) error {
 	// Git paths cannot contain NUL. Frame the bytes by length so arbitrary
 	// file contents cannot be mistaken for another path.
 	fmt.Fprintf(dst, "%s\x00%d %d\x00", name, info.Mode(), info.Size())
-	n, err := io.Copy(dst, f)
+	// Bound growth and avoid os.File.WriteTo allocating a buffer per file.
+	n, err := io.CopyBuffer(dst, io.LimitReader(f, info.Size()+1), buf)
 	if err != nil {
 		return err
 	}

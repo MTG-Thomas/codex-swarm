@@ -18,7 +18,6 @@ import (
 	gh "github.com/MTG-Thomas/codex-swarm/internal/github"
 	"github.com/MTG-Thomas/codex-swarm/internal/proofcache"
 	"github.com/MTG-Thomas/codex-swarm/internal/readiness"
-	"github.com/MTG-Thomas/codex-swarm/internal/repohints"
 	"github.com/MTG-Thomas/codex-swarm/internal/store"
 )
 
@@ -206,14 +205,14 @@ func (c cli) issueReport(args []string) error {
 }
 
 func requireFreshGateEvidence(st *store.JSONStore, worker store.Worker, requiredGateIDs []string) error {
-	repoRoot := strings.TrimSpace(worker.ProjectRoot)
-	if repoRoot == "" {
-		if len(requiredGateIDs) == 0 {
-			return nil
-		}
-		return fmt.Errorf("quality gates unavailable: worker %s has no repo path", worker.ID)
+	if worker.ProjectRoot == "" && truthfulWorkerWorktree(worker) == "" && len(requiredGateIDs) == 0 {
+		return nil
 	}
-	required, err := requiredQualityGates(repoRoot, requiredGateIDs)
+	repoRoot, err := gateCheckout(worker, "")
+	if err != nil {
+		return err
+	}
+	required, err := qualityGates(repoRoot, worker.ProjectRoot, requiredGateIDs)
 	if err != nil {
 		return err
 	}
@@ -228,6 +227,7 @@ func requireFreshGateEvidence(st *store.JSONStore, worker store.Worker, required
 	if err != nil {
 		return fmt.Errorf("cannot verify gate evidence for worker %s in %s: %w", worker.ID, repoRoot, err)
 	}
+	order := proofcache.GateOrder(worker)
 	for _, gate := range required {
 		_, err := proofcache.Lookup(evidence, proofcache.Query{
 			Repo:          repoRoot,
@@ -236,6 +236,7 @@ func requireFreshGateEvidence(st *store.JSONStore, worker store.Worker, required
 			Head:          head,
 			TreeHash:      digest,
 			NotBefore:     worker.UpdatedAt,
+			AfterUpdate:   order,
 			RequirePassed: true,
 		})
 		if err != nil {
@@ -243,42 +244,6 @@ func requireFreshGateEvidence(st *store.JSONStore, worker store.Worker, required
 		}
 	}
 	return nil
-}
-
-func requiredQualityGates(repoRoot string, explicit []string) ([]readiness.Gate, error) {
-	hints, _, ok, err := repohints.Load(repoRoot)
-	if err != nil {
-		return nil, err
-	}
-	byID := map[string]readiness.Gate{}
-	if ok {
-		for _, gate := range hints.QualityGates {
-			id := strings.TrimSpace(gate.ID)
-			byID[id] = readiness.Gate{
-				ID:      id,
-				Command: strings.TrimSpace(gate.Command),
-				Scope:   strings.TrimSpace(gate.Scope),
-			}
-		}
-	}
-	if len(explicit) == 0 {
-		gates := make([]readiness.Gate, 0, len(byID))
-		for _, gate := range hints.QualityGates {
-			if resolved, ok := byID[strings.TrimSpace(gate.ID)]; ok {
-				gates = append(gates, resolved)
-			}
-		}
-		return gates, nil
-	}
-	gates := make([]readiness.Gate, 0, len(explicit))
-	for _, id := range explicit {
-		if gate, ok := byID[id]; ok {
-			gates = append(gates, gate)
-			continue
-		}
-		gates = append(gates, readiness.Gate{ID: id})
-	}
-	return gates, nil
 }
 
 func (c cli) issueClaim(args []string) error {
