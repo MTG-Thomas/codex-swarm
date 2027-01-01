@@ -178,15 +178,48 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # Check each native exit code, including transient readiness failures.
+          $PSNativeCommandUseErrorActionPreference = $false
           $env:CODEX_SWARM_DAEMON_ADDR = '127.0.0.1:18789'
-          $env:CODEX_SWARM_STATE = Join-Path $env:APPDATA ("codex-swarm-ci-service-" + [guid]::NewGuid().ToString('N') + '\state.db')
+          # LocalSystem needs a private state path outside the runner's user profile.
+          $env:CODEX_SWARM_STATE = Join-Path $env:ProgramData ("codex-swarm-ci-service-" + [guid]::NewGuid().ToString('N') + '\state.db')
+          $env:CODEX_SWARM_LOG_FILE = Join-Path $env:RUNNER_TEMP ("csd-service-" + [guid]::NewGuid() + '.log')
           $serviceName = 'codex-swarm-daemon'
-          try {
-            .\csd.exe uninstall | Out-Host
-          } catch {
+
+          # Only emit known categories. Log lines and status errors can contain private paths.
+          function Get-Diagnostic([string]$line) {
+            switch -Regex ($line) {
+              'private path directory can be replaced' { return 'replaceable directory' }
+              'private path directory has an untrusted owner' { return 'untrusted directory owner' }
+              'private file must be owned' { return 'unexpected file owner' }
+              'access is denied' { return 'access denied' }
+              'actively refused|connection refused' { return 'connection refused' }
+              'initialize daemon authentication|open private daemon token|daemon returned 401' { return 'authentication failed' }
+              ' csd: listen ' { return 'listen failed' }
+              ' csd: ' { return 'daemon error' }
+              '^csd listening ' { return 'listening' }
+              ' csd starting$' { return 'starting' }
+              default { return 'unknown' }
+            }
           }
+          function Get-SmokeService {
+            try {
+              Get-CimInstance Win32_Service -Filter "Name='$serviceName'" -Property State,ExitCode,ServiceSpecificExitCode -ErrorAction Stop
+            } catch { throw 'Service state lookup failed' }
+          }
+          function Remove-SmokeService {
+            .\csd.exe uninstall
+            if ($LASTEXITCODE -ne 0) { throw "csd uninstall failed with exit code $LASTEXITCODE" }
+            if (Get-SmokeService) {
+              throw "service still exists after uninstall"
+            }
+          }
+
+          if (Get-SmokeService) { Remove-SmokeService }
+          $failed = $false
           try {
             .\csd.exe install
+            if ($LASTEXITCODE -ne 0) { throw "csd install failed with exit code $LASTEXITCODE" }
             $service = Get-Service -Name $serviceName
             if ($service.Status -ne 'Stopped') {
               throw "expected installed service to start stopped, got $($service.Status)"
@@ -196,28 +229,36 @@ jobs:
 
             $env:CODEX_SWARM_DAEMON_URL = "http://$($env:CODEX_SWARM_DAEMON_ADDR)"
             for ($i = 1; $i -le 20; $i++) {
-              try {
-                .\csd.exe status
-                break
-              } catch {
-                if ($i -eq 20) {
-                  throw
-                }
-                Start-Sleep -Seconds 1
+              $probe = .\csd.exe status 2>&1
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($i -eq 20) {
+                throw "csd status failed after 20 attempts with exit code $LASTEXITCODE ($(Get-Diagnostic $probe))"
               }
+              Start-Sleep -Seconds 1
             }
+            $service.Refresh()
+            if ($service.Status -ne 'Running') { throw "service ended in state $($service.Status)" }
+          } catch {
+            $failed = $true
+            try {
+              $scm = Get-SmokeService
+              if ($scm) {
+                Write-Warning "Service state=$($scm.State) exit=$($scm.ExitCode) serviceExit=$($scm.ServiceSpecificExitCode)"
+              } else { Write-Warning 'Service not registered' }
+            } catch { Write-Warning 'Service state unavailable' }
+            try {
+              $last = Get-Content -LiteralPath $env:CODEX_SWARM_LOG_FILE -Tail 1
+              Write-Warning "csd startup=$(Get-Diagnostic $last)"
+            } catch { Write-Warning 'csd startup log unavailable' }
+            throw
           } finally {
+            try { Stop-Service -Name $serviceName -ErrorAction SilentlyContinue } catch {}
             try {
-              Stop-Service -Name $serviceName -ErrorAction SilentlyContinue
+              Remove-SmokeService
             } catch {
+              if (-not $failed) { throw }
+              Write-Warning "Service cleanup also failed: $_"
             }
-            try {
-              .\csd.exe uninstall | Out-Host
-            } catch {
-            }
-          }
-          if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
-            throw "service still exists after uninstall"
           }
 
       - name: Windows installer smoke
