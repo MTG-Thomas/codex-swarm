@@ -16,15 +16,24 @@ import (
 	"strings"
 )
 
+const maxWorktrees = 128 // Includes the root and all nested submodules.
+
 // Source identifies the checked-out bytes, including local edits and
 // non-ignored untracked files. Git status alone cannot distinguish two
 // different edits to the same file.
 func Source(ctx context.Context, repo string) (head, digest string, err error) {
-	remaining := 128 // Count the top-level worktree and all nested submodules.
-	return source(ctx, repo, 0, &remaining)
+	remaining := maxWorktrees
+	return source(ctx, repo, 0, &remaining, false)
 }
 
-func source(ctx context.Context, repo string, depth int, remaining *int) (head, digest string, err error) {
+// WorktreeSource requires the confirmed checkout itself to be the Git root.
+// A missing worktree can otherwise resolve to an enclosing repository.
+func WorktreeSource(ctx context.Context, repo string) (head, digest string, err error) {
+	remaining := maxWorktrees
+	return source(ctx, repo, 0, &remaining, true)
+}
+
+func source(ctx context.Context, repo string, depth int, remaining *int, requireRoot bool) (head, digest string, err error) {
 	if depth > 8 || *remaining == 0 {
 		return "", "", fmt.Errorf("submodule limit exceeded")
 	}
@@ -40,8 +49,11 @@ func source(ctx context.Context, repo string, depth int, remaining *int) (head, 
 		return "", "", fmt.Errorf("resolve Git worktree and HEAD: %w", err)
 	}
 	top, head, ok := strings.Cut(strings.TrimSuffix(string(out), "\n"), "\n")
-	if !ok || head == "" || strings.Contains(head, "\n") || (depth > 0 && !SameCheckout(top, repo)) {
+	if !ok || head == "" || strings.Contains(head, "\n") {
 		return "", "", fmt.Errorf("cannot identify Git worktree and HEAD")
+	}
+	if requireRoot && !SameCheckout(top, repo) {
+		return "", "", fmt.Errorf("Git worktree root %q differs from checkout %q", top, repo)
 	}
 	entries, err := worktreeEntries(ctx, top)
 	if err != nil {
@@ -74,7 +86,7 @@ func source(ctx context.Context, repo string, depth int, remaining *int) (head, 
 			if !info.IsDir() {
 				return head, "", fmt.Errorf("submodule %q is not a directory", name)
 			}
-			commit, tree, err := source(ctx, filepath.Join(top, name), depth+1, remaining)
+			commit, tree, err := source(ctx, filepath.Join(top, name), depth+1, remaining, true)
 			if err != nil {
 				return head, "", fmt.Errorf("submodule %q: %w", name, err)
 			}

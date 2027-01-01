@@ -109,7 +109,7 @@ func (c cli) gateRecord(args []string) error {
 	if err != nil {
 		return err
 	}
-	head, digest, sourceErr := proofcache.Source(context.Background(), repoRoot)
+	head, digest, sourceErr := gateSource(worker, repoRoot)
 	recordCommit := strings.TrimSpace(*commit)
 	if recordCommit == "" {
 		recordCommit = head
@@ -142,6 +142,13 @@ func (c cli) gateRecord(args []string) error {
 		fmt.Fprintf(c.out, "commit=%s\n", evidence.Commit)
 	}
 	return nil
+}
+
+func gateSource(worker store.Worker, repo string) (head, digest string, err error) {
+	if truthfulWorkerWorktree(worker) != "" {
+		return proofcache.WorktreeSource(context.Background(), repo)
+	}
+	return proofcache.Source(context.Background(), repo)
 }
 
 // Only a confirmed managed or host worktree overrides the project root.

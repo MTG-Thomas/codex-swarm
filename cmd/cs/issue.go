@@ -223,7 +223,7 @@ func requireFreshGateEvidence(st *store.JSONStore, worker store.Worker, required
 	if err != nil {
 		return err
 	}
-	head, digest, err := proofcache.Source(context.Background(), repoRoot)
+	head, digest, err := gateSource(worker, repoRoot)
 	if err != nil {
 		return fmt.Errorf("cannot verify gate evidence for worker %s in %s: %w", worker.ID, repoRoot, err)
 	}

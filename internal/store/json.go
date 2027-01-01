@@ -235,10 +235,25 @@ func (s *JSONStore) GetWorker(id string) (Worker, error) {
 		if !found {
 			return ErrWorkerNotFound
 		}
-		worker.GateCutoff, worker.GateCutoffKnown, err = getRecord[int64](s.tx, "gate_cutoff", id)
+		cutoff, _, err := getRecord[int64](s.tx, "gate_cutoff", id)
 		if err != nil {
 			return err
 		}
+		// Before the triggers, edits could leave a missing or obsolete cutoff.
+		// The first save with triggers fixes the boundary for all workers.
+		// Until then, no existing sequence can prove it followed an edit.
+		first, started, err := getRecord[int64](s.tx, "gate_start", "singleton")
+		if err != nil {
+			return err
+		}
+		floor := first - 1
+		if !started {
+			floor, _, err = getRecord[int64](s.tx, "gate_sequence", "singleton")
+			if err != nil {
+				return err
+			}
+		}
+		worker.GateCutoff, worker.GateCutoffKnown = max(cutoff, floor), true
 		normalizeWorkerLifecycleForRead(&worker)
 		got = worker
 		return nil
@@ -413,27 +428,9 @@ func (s *JSONStore) ListGateEvidence() ([]GateEvidence, error) {
 	var evidence []GateEvidence
 	err := s.withStateLock(func() error {
 		var err error
-		evidence, err = listRecords[GateEvidence](s.tx, "gate_evidence")
+		evidence, err = listGateEvidence(s.tx)
 		if err != nil {
 			return err
-		}
-		first, _, err := getRecord[int64](s.tx, "gate_start", "singleton")
-		if err != nil {
-			return err
-		}
-		for i := range evidence {
-			row := &evidence[i]
-			if row.Sequence != 0 {
-				continue
-			}
-			last, found, err := getRecord[int64](s.tx, "gate_seen", row.ID)
-			if err != nil {
-				return err
-			}
-			row.ObservedBefore = first
-			if found {
-				row.ObservedBefore = last + 1
-			}
 		}
 		sort.Slice(evidence, func(i, j int) bool {
 			return evidence[i].TakesPrecedenceOver(evidence[j])
@@ -441,6 +438,43 @@ func (s *JSONStore) ListGateEvidence() ([]GateEvidence, error) {
 		return nil
 	})
 	return evidence, err
+}
+
+func listGateEvidence(q sqlExecutor) (evidence []GateEvidence, err error) {
+	first, _, err := getRecord[int64](q, "gate_start", "singleton")
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.Query(`SELECT gate.payload, seen.payload FROM records AS gate
+		LEFT JOIN records AS seen ON seen.kind='gate_seen' AND seen.id=gate.id
+		WHERE gate.kind='gate_evidence'`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, rows.Close()) }()
+	for rows.Next() {
+		var payload sql.RawBytes
+		var seen sql.Null[[]byte]
+		if err := rows.Scan(&payload, &seen); err != nil {
+			return nil, err
+		}
+		var row GateEvidence
+		if err := json.Unmarshal(payload, &row); err != nil {
+			return nil, fmt.Errorf("decode SQLite record kind=\"gate_evidence\": %w", err)
+		}
+		if row.Sequence == 0 {
+			row.ObservedBefore = first
+			if seen.Valid {
+				var last int64
+				if err := json.Unmarshal(seen.V, &last); err != nil {
+					return nil, fmt.Errorf("decode SQLite record kind=\"gate_seen\" id=%q: %w", row.ID, err)
+				}
+				row.ObservedBefore = last + 1
+			}
+		}
+		evidence = append(evidence, row)
+	}
+	return evidence, rows.Err()
 }
 
 // SaveSchedule inserts or replaces one schedule record.

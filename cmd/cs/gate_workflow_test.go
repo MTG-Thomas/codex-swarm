@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,76 @@ import (
 	"github.com/MTG-Thomas/codex-swarm/internal/repohints"
 	"github.com/MTG-Thomas/codex-swarm/internal/store"
 )
+
+func TestIssueReportUpgradesGateOrder(t *testing.T) {
+	repo := initCLITestRepo(t)
+	gh := installFakeGH(t, fakeGHState{})
+	state := filepath.Join(t.TempDir(), "state.db")
+	issue := "owner/repo#42"
+	now := time.Unix(100, 0).UTC()
+	head, tree, err := proofcache.Source(t.Context(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Older clients could edit a worker without updating an existing cutoff.
+	// The second worker predates cutoffs altogether.
+	db, err := sql.Open("sqlite", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE TABLE records(kind TEXT,id TEXT,payload BLOB,updated_at TEXT,PRIMARY KEY(kind,id))`)
+	exec(`INSERT INTO records VALUES ('gate_sequence','singleton',2,''), ('gate_cutoff','edited',1,'')`)
+	insert := func(kind, id string, value any) {
+		t.Helper()
+		payload, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(`INSERT INTO records VALUES (?,?,?,'')`, kind, id, payload)
+	}
+	insert("worker", "edited", store.Worker{ID: "edited", ProjectRoot: repo, Report: "changed", UpdatedAt: now.Add(time.Second)})
+	insert("worker", "older", store.Worker{ID: "older", ProjectRoot: repo, UpdatedAt: now})
+	insert("gate_evidence", "shared", store.GateEvidence{ID: "shared", GateID: "vet", Repo: repo,
+		Command: "vet", Sequence: 2, Commit: head, TreeHash: tree, CreatedAt: now})
+
+	c := cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+	report := func(worker, gates string) error {
+		return c.run([]string{"issue", "report", "--state", state, "--worker", worker, "--issue", issue, "--gate", gates})
+	}
+	record := func(gate string) {
+		t.Helper()
+		now = now.Add(time.Minute)
+		if err := c.run([]string{"gate", "record", "--state", state, "--worker", "older", "--gate", gate, "--command", gate}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := report("edited", "vet"); err == nil || !strings.Contains(err.Error(), "stale evidence") {
+		t.Errorf("pre-trigger pass after edit = %v", err)
+	}
+	record("vet")
+	if err := report("edited", "vet"); err != nil {
+		t.Fatalf("fresh shared pass: %v", err)
+	}
+	// A legacy gate append advances updated_at and drops unknown event fields.
+	now = now.Add(time.Minute)
+	insert("gate_evidence", "legacy", store.GateEvidence{ID: "legacy", WorkerID: "older", GateID: "test", Repo: repo, CreatedAt: now})
+	exec(`UPDATE records SET payload=json_set(json_remove(CAST(payload AS TEXT),'$.events[0].evidence_id'),
+		'$.updated_at',?,'$.events[#]',json_object('type','quality.gate')) WHERE kind='worker' AND id='older'`, now.Format(time.RFC3339))
+	record("test")
+	if err := report("older", "test,vet"); err != nil {
+		t.Fatalf("refreshing test invalidated its vet sibling: %v", err)
+	}
+	if got := readFakeGHState(t, gh); len(got.Calls) != 2 || len(got.Comments) != 2 {
+		t.Fatalf("expected exactly two fresh reports, got %v", got.Calls)
+	}
+}
 
 // Use the repository's hints and ignore rules with a small Go module so the
 // configured "go test ./..." runs for real without recursively running this test.

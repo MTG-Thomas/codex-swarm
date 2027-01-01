@@ -849,13 +849,20 @@ func TestIssueReportRejectsMixedWorktreeProofs(t *testing.T) {
 
 func TestIssueReportUsesWorkerCheckout(t *testing.T) {
 	repo := initCLITestRepo(t)
+	runCLITestGit(t, repo, "config", "core.autocrlf", "false")
 	writeRepoHintsWithQualityGate(t, repo)
+	if err := os.Chmod(filepath.Join(repo, "codex-swarm.hints.json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".codex-swarm/worktrees/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	runCLITestGit(t, repo, "add", ".")
 	runCLITestGit(t, repo, "commit", "-m", "configure gate")
-	worktree := filepath.Join(t.TempDir(), "linked")
-	runCLITestGit(t, repo, "worktree", "add", "--detach", worktree, "HEAD")
 	for _, event := range []string{"worktree.created", "native.task.bound"} {
 		t.Run(event, func(t *testing.T) {
+			worktree := filepath.Join(repo, ".codex-swarm", "worktrees", event)
+			runCLITestGit(t, repo, "worktree", "add", "--detach", worktree, "HEAD")
 			gh := installFakeGH(t, fakeGHState{})
 			state := filepath.Join(t.TempDir(), "state.db")
 			now := time.Date(2026, 6, 27, 12, 0, 0, 0, time.UTC)
@@ -896,6 +903,30 @@ func TestIssueReportUsesWorkerCheckout(t *testing.T) {
 			if err := c.run(report); err != nil {
 				t.Fatalf("worker checkout pass: %v", err)
 			}
+			// Git can still discover the parent at the same HEAD. It ignores
+			// both the moved checkout and the replacement files.
+			if err := os.Rename(worktree, worktree+"-moved"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(worktree, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(worktree, "broken.go"), []byte("broken"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.run(report); err == nil || !strings.Contains(err.Error(), "worktree") {
+				t.Errorf("report from replaced worker checkout = %v", err)
+			}
+			if err := record("--worker", "w-report"); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := st.ListGateEvidence()
+			if err != nil || len(rows) != 4 || rows[1].TreeHash != rows[3].TreeHash {
+				t.Fatalf("expected matching initial checkout and parent digests, got %+v, %v", rows, err)
+			}
+			if rows[0].TreeHash != "" {
+				t.Errorf("replaced checkout yielded reusable digest %s", rows[0].TreeHash)
+			}
 			if got := readFakeGHState(t, gh); len(got.Calls) != 1 {
 				t.Fatalf("GitHub calls = %v, want one report", got.Calls)
 			}
@@ -923,7 +954,11 @@ func TestQualityGatesPreserveProjectRequirements(t *testing.T) {
 }
 
 func TestIssueReportRespectsNewerGateThroughCheckoutAlias(t *testing.T) {
-	repo := initCLITestRepo(t)
+	// An ordinary project may live below the Git root.
+	repo := filepath.Join(initCLITestRepo(t), "project")
+	if err := os.Mkdir(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	writeRepoHintsWithQualityGate(t, repo)
 	alias := filepath.Join(t.TempDir(), "alias")
 	if err := os.Symlink(repo, alias); err != nil {

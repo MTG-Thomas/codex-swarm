@@ -516,6 +516,8 @@ cs gate record --worker <worker-id> --gate test `
 Run each command in the worker's checkout before recording its result.
 With `--worker`, recording and reporting use the confirmed managed or host
 worktree, falling back to the project root only for workers without one.
+Git must identify a confirmed worktree as the checkout root. If Git finds
+only a parent repository, the recorded result cannot satisfy a gate.
 An explicit `--repo` must point to the same directory. Directory aliases
 resolve to one checkout. The default gate list includes both checkout and
 project requirements. Conflicting commands for one gate ID block reuse.
@@ -534,8 +536,10 @@ the pass can follow the edit even if the clock moves backwards. A pass must
 still be timestamped strictly after any failure.
 
 Older clients may write results without a sequence. Those records stay in
-history and block reuse for that gate and checkout. Rerun the command and
-record a fresh result with the current CLI after the older timestamps.
+history and block reuse for that gate and checkout. Results recorded before
+the ledger began tracking worker edits also need a refresh, even if they
+already have a sequence. Rerun the command and record a fresh result with
+the current CLI after the older timestamps.
 `cs attention` uses the same failure rule within each worker and scope.
 
 Record each result against the same Git HEAD and worktree contents. The CLI
