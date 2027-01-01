@@ -181,7 +181,8 @@ jobs:
           # Check each native exit code, including transient readiness failures.
           $PSNativeCommandUseErrorActionPreference = $false
           $env:CODEX_SWARM_DAEMON_ADDR = '127.0.0.1:18789'
-          $env:CODEX_SWARM_STATE = Join-Path $env:APPDATA ("codex-swarm-ci-service-" + [guid]::NewGuid().ToString('N') + '\state.db')
+          # LocalSystem needs a private state path outside the runner's user profile.
+          $env:CODEX_SWARM_STATE = Join-Path $env:ProgramData ("codex-swarm-ci-service-" + [guid]::NewGuid().ToString('N') + '\state.db')
           $env:CODEX_SWARM_LOG_FILE = Join-Path $env:RUNNER_TEMP ("csd-service-" + [guid]::NewGuid() + '.log')
           $serviceName = 'codex-swarm-daemon'
 
@@ -193,7 +194,7 @@ jobs:
               'private file must be owned' { return 'unexpected file owner' }
               'access is denied' { return 'access denied' }
               'actively refused|connection refused' { return 'connection refused' }
-              'initialize daemon authentication|open private daemon token' { return 'authentication failed' }
+              'initialize daemon authentication|open private daemon token|daemon returned 401' { return 'authentication failed' }
               ' csd: listen ' { return 'listen failed' }
               ' csd: ' { return 'daemon error' }
               '^csd listening ' { return 'listening' }
@@ -201,15 +202,20 @@ jobs:
               default { return 'unknown' }
             }
           }
+          function Get-SmokeService {
+            try {
+              Get-CimInstance Win32_Service -Filter "Name='$serviceName'" -Property State,ExitCode,ServiceSpecificExitCode -ErrorAction Stop
+            } catch { throw 'Service state lookup failed' }
+          }
           function Remove-SmokeService {
             .\csd.exe uninstall
             if ($LASTEXITCODE -ne 0) { throw "csd uninstall failed with exit code $LASTEXITCODE" }
-            if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
+            if (Get-SmokeService) {
               throw "service still exists after uninstall"
             }
           }
 
-          if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { Remove-SmokeService }
+          if (Get-SmokeService) { Remove-SmokeService }
           $failed = $false
           try {
             .\csd.exe install
@@ -235,7 +241,7 @@ jobs:
           } catch {
             $failed = $true
             try {
-              $scm = Get-CimInstance Win32_Service -Filter "Name='$serviceName'" -Property State,ExitCode,ServiceSpecificExitCode
+              $scm = Get-SmokeService
               if ($scm) {
                 Write-Warning "Service state=$($scm.State) exit=$($scm.ExitCode) serviceExit=$($scm.ServiceSpecificExitCode)"
               } else { Write-Warning 'Service not registered' }
