@@ -128,13 +128,13 @@ func (c cli) gateRecord(args []string) error {
 	}
 	if evidence.WorkerID != "" {
 		if _, err := s.UpdateWorker(evidence.WorkerID, func(worker *store.Worker) error {
+			// Advancing UpdatedAt here would invalidate earlier gates for unchanged work.
 			worker.Events = append(worker.Events, store.Event{
 				At:       now,
 				Type:     "quality.gate",
 				Message:  fmt.Sprintf("gate=%s exit=%d command=%s", evidence.GateID, evidence.ExitCode, evidence.Command),
 				WorkerID: evidence.WorkerID,
 			})
-			worker.UpdatedAt = now
 			return nil
 		}); err != nil {
 			return err

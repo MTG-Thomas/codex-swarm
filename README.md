@@ -509,7 +509,10 @@ cs gate record --repo . --worker <worker-id> --gate test `
 ```
 
 Recorded evidence includes the command, result, commit, timestamp, and worker.
-Recording a gate does not run the command for you.
+Recording a gate does not run the command for you. With `--worker`, it appends a
+timestamped `quality.gate` event without changing the worker's update time.
+You can record the required gates in sequence for `cs issue report`. A later
+worker update makes earlier results stale.
 
 ### Preserve coordination decisions
 

@@ -723,6 +723,65 @@ func TestIssueReportPostsWorkerReportWithFakeGH(t *testing.T) {
 	}
 }
 
+func TestIssueReportKeepsSequentialGatesFreshUntilWorkerChanges(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.db")
+	ghStatePath := installFakeGH(t, fakeGHState{})
+	issue := "owner/repo#42"
+	repo := initCLITestRepo(t)
+	hints := `{"quality_gates":[
+		{"id":"test","command":"go test ./..."},
+		{"id":"vet","command":"go vet ./..."}
+	]}`
+	if err := os.WriteFile(filepath.Join(repo, "codex-swarm.hints.json"), []byte(hints), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	updated := time.Date(2026, 6, 27, 12, 0, 0, 0, time.UTC)
+	saveIssueReportWorker(t, state, issue, repo, updated)
+	now := updated
+	c := cli{out: &bytes.Buffer{}, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+	record := func(gate, exitCode string) {
+		t.Helper()
+		now = now.Add(time.Minute)
+		if err := c.run([]string{"gate", "record", "--state", state, "--repo", repo, "--worker", "w-report", "--gate", gate, "--exit-code", exitCode}); err != nil {
+			t.Fatalf("record %s: %v", gate, err)
+		}
+	}
+	report := []string{"issue", "report", "--state", state, "--issue", issue, "--worker", "w-report"}
+	record("test", "0")
+	if err := c.run(report); err == nil || !strings.Contains(err.Error(), "quality gate vet proof cache miss: missing evidence") {
+		t.Fatalf("issue report without vet = %v, want missing evidence", err)
+	}
+	record("vet", "0")
+	if err := c.run(report); err != nil {
+		t.Fatalf("issue report after both gates passed: %v", err)
+	}
+	record("vet", "1")
+	if err := c.run(report); err == nil || !strings.Contains(err.Error(), "cached command failed with exit code 1") {
+		t.Fatalf("issue report after vet failed = %v, want latest failure", err)
+	}
+	worker := mustGetWorker(t, state, "w-report")
+	if !worker.UpdatedAt.Equal(updated) || len(worker.Events) != 3 {
+		t.Fatalf("worker updated at %v, events = %#v", worker.UpdatedAt, worker.Events)
+	}
+	for i, event := range worker.Events {
+		if event.Type != "quality.gate" || !event.At.Equal(updated.Add(time.Duration(i+1)*time.Minute)) {
+			t.Fatalf("gate event %d = %#v", i, event)
+		}
+	}
+
+	now = now.Add(time.Minute)
+	if err := c.run([]string{"report", "--state", state, "--note", "revised work", "w-report", "done"}); err != nil {
+		t.Fatalf("update worker: %v", err)
+	}
+	record("vet", "0")
+	if err := c.run(report); err == nil || !strings.Contains(err.Error(), "quality gate test proof cache miss: stale evidence") {
+		t.Fatalf("issue report after worker change = %v, want stale test evidence", err)
+	}
+	if got := readFakeGHState(t, ghStatePath); len(got.Calls) != 1 || len(got.Comments) != 1 {
+		t.Fatalf("fake GitHub calls = %v, comments = %d, want one report", got.Calls, len(got.Comments))
+	}
+}
+
 func TestIssueReportRejectsMissingGateEvidenceBeforeGitHubMutation(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state.json")
 	ghStatePath := installFakeGH(t, fakeGHState{})
