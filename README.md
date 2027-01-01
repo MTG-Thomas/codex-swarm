@@ -509,12 +509,58 @@ Repositories can advertise commands and quality gates in
 ```powershell
 cs repo hints --repo .
 cs gate list --repo .
-cs gate record --repo . --worker <worker-id> --gate test `
+cs gate record --worker <worker-id> --gate test `
   --exit-code 0 --output "go test ./... passed"
 ```
 
+Run each command in the worker's checkout before recording its result.
+With `--worker`, recording and reporting use the confirmed managed or host
+worktree, falling back to the project root only for workers without one.
+Git must identify a confirmed worktree as the checkout root, even when
+no gates are visible. A missing worktree can hide its local requirements.
+An explicit `--repo` must point to the same directory. Directory aliases
+resolve to one checkout. The default gate list includes both checkout and
+project requirements. Conflicting commands for one gate ID block reuse.
+
 Recorded evidence includes the command, result, commit, timestamp, and worker.
-Recording a gate does not run the command for you.
+Recording a gate does not run the command for you. With `--worker`, each
+`quality.gate` event counts as recent activity when `cs status` filters workers
+and when janitor checks workers and claims. The worker's `updated_at` still
+reflects the last work change.
+
+You can record the required gates in sequence for `cs issue report`. Workers
+sharing a checkout use the last result recorded for each gate, including
+results recorded without `--worker`. A worker edit invalidates earlier results
+for that worker. When the ledger records the order of the edit and the pass,
+the pass can follow the edit even if the clock moves backwards. A pass must
+still be timestamped strictly after any failure.
+
+Older clients may write results without a sequence. Those records stay in
+history and block reuse for that gate and checkout. Results recorded before
+the ledger began tracking worker edits also need a refresh, even if they
+already have a sequence. Rerun the command and record a fresh result with
+the current CLI after the older timestamps.
+`cs attention` uses the same failure rule within each worker and scope.
+
+Record each result against the same Git HEAD and worktree contents. The CLI
+hashes tracked and non-ignored untracked files at recording and reporting time.
+The digest includes the project's path relative to the Git root. A result
+from a subdirectory cannot stand in for a checkout restored at the same path.
+Refresh older proofs that lack this directory identity.
+Staging unchanged files or deletions preserves the digest. Keep build outputs
+outside that set. This repository ignores the `cs` and `csd` binaries at its
+root. Source files in directories with those names still count. Other
+projects use their own Git ignore rules.
+
+Relative symlinks, including directory links within a target path, must
+resolve within the same checkout’s file list. The digest includes the link
+text and the visible target contents.
+External, ignored, missing or cyclic targets block verification. Initialized
+submodules contribute their checked-out HEAD and their own tracked and
+visible untracked files. The CLI never initializes or fetches submodules.
+It checks at most 128 worktrees including the root, eight submodule levels
+and 32 link hops. Older proofs without a hash and results from unverifiable
+trees cannot satisfy a gate.
 
 ### Preserve coordination decisions
 

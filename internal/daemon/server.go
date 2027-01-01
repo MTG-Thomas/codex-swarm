@@ -490,12 +490,21 @@ func (s *Server) handleWorkers(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w, r)
 		return
 	}
+	var since time.Time
+	if value := r.URL.Query().Get("gate_since"); value != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			writeRouteError(w, r, http.StatusBadRequest, "invalid_filter", "gate_since must be RFC3339")
+			return
+		}
+		since = parsed
+	}
 	workers, err := s.store.ListWorkers()
 	if err != nil {
 		writeRouteError(w, r, http.StatusInternalServerError, "store_read_failed", err.Error())
 		return
 	}
-	writeJSON(w, WorkersResponse{Workers: summarizeWorkers(workers)})
+	writeJSON(w, WorkersResponse{Workers: summarizeWorkers(workers, since)})
 }
 
 func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
@@ -783,8 +792,18 @@ func (c Client) Status(ctx context.Context) (Status, error) {
 
 // Workers returns compact worker summaries from the daemon.
 func (c Client) Workers(ctx context.Context) (WorkersResponse, error) {
+	return c.WorkersWithGateActivity(ctx, time.Time{})
+}
+
+// WorkersWithGateActivity marks otherwise old workers kept recent by a gate.
+// Older daemons ignore the query and retain their original recency behavior.
+func (c Client) WorkersWithGateActivity(ctx context.Context, since time.Time) (WorkersResponse, error) {
+	path := "/workers"
+	if !since.IsZero() {
+		path += "?gate_since=" + url.QueryEscape(since.UTC().Format(time.RFC3339Nano))
+	}
 	var workers WorkersResponse
-	if err := c.get(ctx, "/workers", &workers); err != nil {
+	if err := c.get(ctx, path, &workers); err != nil {
 		if !isLegacyFallbackStatus(err) {
 			return WorkersResponse{}, err
 		}
@@ -1091,7 +1110,7 @@ func writeJSON(w http.ResponseWriter, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func summarizeWorkers(workers []store.Worker) []WorkerStatus {
+func summarizeWorkers(workers []store.Worker, since time.Time) []WorkerStatus {
 	summaries := make([]WorkerStatus, 0, len(workers))
 	for _, worker := range workers {
 		summaries = append(summaries, WorkerStatus{
@@ -1111,6 +1130,7 @@ func summarizeWorkers(workers []store.Worker) []WorkerStatus {
 			RuntimeOwner:     string(worker.RuntimeOwner),
 			Prompt:           worker.Prompt,
 			UpdatedAt:        worker.UpdatedAt,
+			RecentGate:       worker.UpdatedAt.Before(since) && !worker.LastActivity().Before(since),
 		})
 	}
 	return summaries

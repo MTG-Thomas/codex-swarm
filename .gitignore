@@ -2,6 +2,10 @@
 .codex-swarm/
 .sonar/
 bin/
+/cs
+!/cs/
+/csd
+!/csd/
 coverage.out
 *.exe
 *.test

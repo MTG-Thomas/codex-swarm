@@ -46,7 +46,7 @@ func (c cli) janitorStale(args []string) error {
 	candidates := janitorClaimCandidates(claimsList, workers, now, *older)
 	fmt.Fprintf(c.out, "janitor workers=%d claims=%d stale_workers=%d releasable_claims=%d older=%s state=%s\n", len(workers), len(claimsList), len(staleWorkers), len(candidates), older.String(), *statePath)
 	for _, worker := range staleWorkers {
-		fmt.Fprintf(c.out, "worker=%s status=%s updated=%s issue=%s next=resume-or-report\n", worker.ID, displayWorkerStatus(worker), worker.UpdatedAt.UTC().Format(time.RFC3339), emptyDash(worker.Issue))
+		fmt.Fprintf(c.out, "worker=%s status=%s updated=%s issue=%s next=resume-or-report\n", worker.ID, displayWorkerStatus(worker), worker.LastActivity().UTC().Format(time.RFC3339), emptyDash(worker.Issue))
 	}
 	for _, candidate := range candidates {
 		fmt.Fprintf(c.out, "claim=%s worker=%s reason=%s scope=%s next=release\n", candidate.Claim.ID, emptyDash(candidate.Claim.WorkerID), candidate.Reason, candidate.Claim.Scope)
@@ -110,10 +110,10 @@ func janitorState(st *store.JSONStore) ([]store.Worker, []store.Claim, error) {
 func janitorStaleWorkers(workers []store.Worker, now time.Time, older time.Duration) []store.Worker {
 	var stale []store.Worker
 	for _, worker := range workers {
-		if isTerminalWorker(worker) || worker.UpdatedAt.IsZero() {
+		if isTerminalWorker(worker) {
 			continue
 		}
-		if now.Sub(worker.UpdatedAt.UTC()) > older {
+		if at := worker.LastActivity(); !at.IsZero() && now.Sub(at) > older {
 			stale = append(stale, worker)
 		}
 	}
@@ -139,7 +139,7 @@ func janitorClaimCandidates(claimsList []store.Claim, workers []store.Worker, no
 			reason = "unknown-worker"
 		} else if isTerminalWorker(worker) {
 			reason = "terminal-worker"
-		} else if !worker.UpdatedAt.IsZero() && now.Sub(worker.UpdatedAt.UTC()) > older {
+		} else if at := worker.LastActivity(); !at.IsZero() && now.Sub(at) > older {
 			reason = "stale-worker"
 		}
 		if reason == "" {

@@ -235,6 +235,25 @@ func (s *JSONStore) GetWorker(id string) (Worker, error) {
 		if !found {
 			return ErrWorkerNotFound
 		}
+		cutoff, _, err := getRecord[int64](s.tx, "gate_cutoff", id)
+		if err != nil {
+			return err
+		}
+		// Before the triggers, edits could leave a missing or obsolete cutoff.
+		// The first save with triggers fixes the boundary for all workers.
+		// Until then, no existing sequence can prove it followed an edit.
+		first, started, err := getRecord[int64](s.tx, "gate_start", "singleton")
+		if err != nil {
+			return err
+		}
+		floor := first - 1
+		if !started {
+			floor, _, err = getRecord[int64](s.tx, "gate_sequence", "singleton")
+			if err != nil {
+				return err
+			}
+		}
+		worker.GateCutoff, worker.GateCutoffKnown = max(cutoff, floor), true
 		normalizeWorkerLifecycleForRead(&worker)
 		got = worker
 		return nil
@@ -356,9 +375,52 @@ func (s *JSONStore) ListTraceLanes() ([]TraceLane, error) {
 
 // SaveGateEvidence inserts or replaces one quality gate evidence record.
 func (s *JSONStore) SaveGateEvidence(evidence GateEvidence) error {
+	return s.withStateLock(func() error { return s.saveGateEvidence(evidence) })
+}
+
+// RecordGate commits the CLI result and any worker activity together.
+func (s *JSONStore) RecordGate(evidence GateEvidence) error {
 	return s.withStateLock(func() error {
-		return s.upsert("gate_evidence", evidence.ID, evidence)
+		if err := s.saveGateEvidence(evidence); err != nil || evidence.WorkerID == "" {
+			return err
+		}
+		worker, found, err := getRecord[Worker](s.tx, "worker", evidence.WorkerID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrWorkerNotFound, evidence.WorkerID)
+		}
+		worker.Events = append(worker.Events, Event{
+			At: evidence.CreatedAt, Type: "quality.gate", WorkerID: worker.ID, EvidenceID: evidence.ID,
+			Message: fmt.Sprintf("gate=%s exit=%d command=%s", evidence.GateID, evidence.ExitCode, evidence.Command),
+		})
+		return s.upsert("worker", worker.ID, worker)
 	})
+}
+
+// The immediate SQLite transaction serializes allocation across store handles.
+// Never trust a caller's sequence, including when replacing a record.
+func (s *JSONStore) saveGateEvidence(evidence GateEvidence) error {
+	last, _, err := getRecord[int64](s.tx, "gate_sequence", "singleton")
+	if err != nil {
+		return err
+	}
+	evidence.Sequence = last + 1
+	if evidence.Sequence <= 0 {
+		return errors.New("invalid gate evidence sequence")
+	}
+	// Unmarked legacy rows predate the triggers. Only results recorded
+	// from this transaction onward can establish that they superseded them.
+	if _, err := s.tx.Exec(`INSERT INTO records(kind,id,payload,updated_at)
+		VALUES('gate_start','singleton',?,?) ON CONFLICT(kind,id) DO NOTHING`,
+		evidence.Sequence, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	if err := s.upsert("gate_sequence", "singleton", evidence.Sequence); err != nil {
+		return err
+	}
+	return s.upsert("gate_evidence", evidence.ID, evidence)
 }
 
 // ListGateEvidence returns quality gate evidence sorted by newest first.
@@ -366,16 +428,53 @@ func (s *JSONStore) ListGateEvidence() ([]GateEvidence, error) {
 	var evidence []GateEvidence
 	err := s.withStateLock(func() error {
 		var err error
-		evidence, err = listRecords[GateEvidence](s.tx, "gate_evidence")
+		evidence, err = listGateEvidence(s.tx)
 		if err != nil {
 			return err
 		}
 		sort.Slice(evidence, func(i, j int) bool {
-			return evidence[i].CreatedAt.After(evidence[j].CreatedAt)
+			return evidence[i].TakesPrecedenceOver(evidence[j])
 		})
 		return nil
 	})
 	return evidence, err
+}
+
+func listGateEvidence(q sqlExecutor) (evidence []GateEvidence, err error) {
+	first, _, err := getRecord[int64](q, "gate_start", "singleton")
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.Query(`SELECT gate.payload, seen.payload FROM records AS gate
+		LEFT JOIN records AS seen ON seen.kind='gate_seen' AND seen.id=gate.id
+		WHERE gate.kind='gate_evidence'`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, rows.Close()) }()
+	for rows.Next() {
+		var payload sql.RawBytes
+		var seen sql.Null[[]byte]
+		if err := rows.Scan(&payload, &seen); err != nil {
+			return nil, err
+		}
+		var row GateEvidence
+		if err := json.Unmarshal(payload, &row); err != nil {
+			return nil, fmt.Errorf("decode SQLite record kind=\"gate_evidence\": %w", err)
+		}
+		if row.Sequence == 0 {
+			row.ObservedBefore = first
+			if seen.Valid {
+				var last int64
+				if err := json.Unmarshal(seen.V, &last); err != nil {
+					return nil, fmt.Errorf("decode SQLite record kind=\"gate_seen\" id=%q: %w", row.ID, err)
+				}
+				row.ObservedBefore = last + 1
+			}
+		}
+		evidence = append(evidence, row)
+	}
+	return evidence, rows.Err()
 }
 
 // SaveSchedule inserts or replaces one schedule record.
@@ -935,6 +1034,14 @@ func (s *JSONStore) ensureSQLite() error {
 	return nil
 }
 
+// A worker edit or an unsequenced write supersedes all results through
+// the last committed sequence. The primary key keeps these lookups local.
+const captureGateOrder = `
+	INSERT INTO records(kind,id,payload,updated_at)
+	SELECT CASE NEW.kind WHEN 'worker' THEN 'gate_cutoff' ELSE 'gate_seen' END, NEW.id,
+		COALESCE((SELECT payload FROM records WHERE kind='gate_sequence' AND id='singleton'),0), NEW.updated_at
+	WHERE NEW.kind='worker' OR COALESCE(json_extract(CAST(NEW.payload AS TEXT),'$.sequence'),0)=0`
+
 func openSQLite(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create state directory: %w", err)
@@ -958,6 +1065,22 @@ func openSQLite(path string) (*sql.DB, error) {
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY(kind, id)
 		)`,
+		// Use the same committed sequence for every writer, including older
+		// CLIs. A gate-only append leaves every work field intact. Compare
+		// event counts because older writers omit newer event fields.
+		`CREATE TRIGGER IF NOT EXISTS gate_order_insert AFTER INSERT ON records
+			WHEN NEW.kind IN ('worker','gate_evidence')
+			BEGIN ` + captureGateOrder + ` ON CONFLICT(kind,id) DO NOTHING; END`,
+		`CREATE TRIGGER IF NOT EXISTS gate_order_update AFTER UPDATE OF payload ON records
+			WHEN NEW.kind IN ('worker','gate_evidence') AND NEW.payload <> OLD.payload
+				AND NOT (NEW.kind='worker'
+					AND json_extract(CAST(NEW.payload AS TEXT),'$.events[#-1].type') IS 'quality.gate'
+					AND json_remove(CAST(NEW.payload AS TEXT),'$.events','$.updated_at') =
+						json_remove(CAST(OLD.payload AS TEXT),'$.events','$.updated_at')
+					AND json_array_length(CAST(NEW.payload AS TEXT),'$.events') =
+						1 + COALESCE(json_array_length(CAST(OLD.payload AS TEXT),'$.events'),0))
+			BEGIN ` + captureGateOrder + ` ON CONFLICT(kind,id) DO UPDATE SET
+				payload=excluded.payload,updated_at=excluded.updated_at; END`,
 		`CREATE TABLE IF NOT EXISTS messages (
 			id TEXT PRIMARY KEY,
 			request_id TEXT NOT NULL UNIQUE,
@@ -1239,9 +1362,10 @@ func (s *JSONStore) upsert(kind, id string, value any) error {
 	if err != nil {
 		return fmt.Errorf("marshal %s %s: %w", kind, id, err)
 	}
-	if _, err := s.tx.Exec(`INSERT INTO records(kind,id,payload,updated_at) VALUES(?,?,?,?)
+	_, err = s.tx.Exec(`INSERT INTO records(kind,id,payload,updated_at) VALUES(?,?,?,?)
 		ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at
-		WHERE records.payload <> excluded.payload`, kind, id, payload, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		WHERE records.payload <> excluded.payload`, kind, id, payload, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
 		return fmt.Errorf("upsert SQLite %s %s: %w", kind, id, err)
 	}
 	return nil
@@ -1282,7 +1406,8 @@ func unmarshalAppend[T any](payload []byte, target *[]T) error {
 }
 
 func writeState(q sqlExecutor, state stateFile) error {
-	if _, err := q.Exec(`DELETE FROM records`); err != nil {
+	// Keep the ordering metadata that is not part of the legacy state file.
+	if _, err := q.Exec(`DELETE FROM records WHERE kind NOT IN ('gate_sequence','gate_cutoff','gate_seen','gate_start')`); err != nil {
 		return err
 	}
 	records := make(map[string]map[string]any)

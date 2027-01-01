@@ -72,6 +72,35 @@ func TestCLITraceLifecycle(t *testing.T) {
 	}
 }
 
+func TestJanitorCountsGateActivityUntilItAgesOut(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	state := filepath.Join(t.TempDir(), "state.db")
+	st := store.NewJSONStore(state)
+	repo := initCLITestRepo(t)
+	old := now.Add(-25 * time.Hour)
+	if err := st.SaveWorker(store.Worker{ID: "w", ProjectRoot: repo, Status: store.WorkerRunning, CreatedAt: old, UpdatedAt: old}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveClaim(store.Claim{ID: "c", WorkerID: "w", Repo: repo, Status: store.ClaimActive, ExpiresAt: now.Add(48 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	c := cli{out: &out, err: &bytes.Buffer{}, now: func() time.Time { return now }}
+	if err := c.run([]string{"gate", "record", "--state", state, "--repo", repo, "--worker", "w", "--gate", "test", "--command", "go test ./..."}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"stale_workers=0 releasable_claims=0", "stale_workers=1 releasable_claims=1"} {
+		out.Reset()
+		if err := c.run([]string{"janitor", "stale", "--state", state}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("janitor stale = %q, want %s", out.String(), want)
+		}
+		now = now.Add(25 * time.Hour)
+	}
+}
+
 func TestCLIJANITORStaleReadOnlyAndReleaseApply(t *testing.T) {
 	var out bytes.Buffer
 	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)

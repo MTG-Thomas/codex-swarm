@@ -1,6 +1,7 @@
 package attention
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -62,5 +63,41 @@ func TestDeriveSuppressesResolvedHistory(t *testing.T) {
 	})
 	if len(items) != 0 {
 		t.Fatalf("Derive() = %#v, want resolved history suppressed", items)
+	}
+}
+
+func TestFailedGateFollowsRecordingOrderWithinWorkerScope(t *testing.T) {
+	at := time.Unix(100, 0)
+	pass := store.GateEvidence{ID: "pass", WorkerID: "w", GateID: "test", Sequence: 1, CreatedAt: at.Add(time.Nanosecond)}
+	fail := pass
+	fail.ID, fail.Sequence, fail.ExitCode, fail.CreatedAt = "failed", 2, 1, at
+	fresh := pass
+	fresh.ID, fresh.Sequence = "fresh", 3
+	other := fresh
+	other.WorkerID = "other"
+	tie := fresh
+	tie.CreatedAt = fail.CreatedAt
+	legacy := fail
+	legacy.Sequence = 0
+	for _, tc := range []struct {
+		name string
+		rows []store.GateEvidence
+		want int
+	}{
+		{"rollback", []store.GateEvidence{pass, fail}, 1},
+		{"legacy failure", []store.GateEvidence{pass, legacy}, 1},
+		{"same time", []store.GateEvidence{fail, tie}, 1},
+		{"different worker", []store.GateEvidence{pass, fail, other}, 1},
+		{"fresh rerun", []store.GateEvidence{pass, fail, fresh}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 2 {
+				got := Derive(Input{GateEvidence: tc.rows, Now: at})
+				if len(got) != tc.want || (tc.want == 1 && (got[0].ID != fail.ID || got[0].WorkerID != fail.WorkerID)) {
+					t.Fatalf("items = %v, want %d failures for w", got, tc.want)
+				}
+				slices.Reverse(tc.rows)
+			}
+		})
 	}
 }

@@ -74,6 +74,21 @@ type Worker struct {
 	CreatedAt        time.Time             `json:"created_at"`
 	UpdatedAt        time.Time             `json:"updated_at"`
 	Events           []Event               `json:"events,omitempty"`
+	// GetWorker loads this local proof boundary separately from the public worker record.
+	GateCutoff      int64 `json:"-"`
+	GateCutoffKnown bool  `json:"-"`
+}
+
+// LastActivity includes gate records for cleanup without moving the proof
+// cutoff in UpdatedAt. Older workers may have no events.
+func (w Worker) LastActivity() time.Time {
+	at := w.UpdatedAt
+	for _, event := range w.Events {
+		if event.Type == "quality.gate" && event.At.After(at) {
+			at = event.At
+		}
+	}
+	return at
 }
 
 // RuntimeOwner identifies which process owns a worker's live app-server
@@ -240,14 +255,15 @@ func workerStatusFromLifecycle(lc lifecycle.Lifecycle) WorkerStatus {
 
 // Event records one durable swarm timeline entry.
 type Event struct {
-	At        time.Time `json:"at"`
-	Type      string    `json:"type"`
-	Message   string    `json:"message"`
-	From      string    `json:"from,omitempty"`
-	To        string    `json:"to,omitempty"`
-	Issue     string    `json:"issue,omitempty"`
-	WorkerID  string    `json:"worker,omitempty"`
-	RequestID string    `json:"request_id,omitempty"`
+	At         time.Time `json:"at"`
+	Type       string    `json:"type"`
+	Message    string    `json:"message"`
+	From       string    `json:"from,omitempty"`
+	To         string    `json:"to,omitempty"`
+	Issue      string    `json:"issue,omitempty"`
+	WorkerID   string    `json:"worker,omitempty"`
+	RequestID  string    `json:"request_id,omitempty"`
+	EvidenceID string    `json:"evidence_id,omitempty"`
 }
 
 // MessageKind is the intentionally small coordination vocabulary.
@@ -411,6 +427,7 @@ type TraceLane struct {
 // GateEvidence records proof that a named repo quality gate was evaluated.
 type GateEvidence struct {
 	ID        string    `json:"id"`
+	Sequence  int64     `json:"sequence,omitempty"`
 	GateID    string    `json:"gate_id"`
 	WorkerID  string    `json:"worker_id,omitempty"`
 	Repo      string    `json:"repo,omitempty"`
@@ -419,7 +436,19 @@ type GateEvidence struct {
 	ExitCode  int       `json:"exit_code"`
 	Output    string    `json:"output,omitempty"`
 	Commit    string    `json:"commit,omitempty"`
+	TreeHash  string    `json:"tree_hash,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// ObservedBefore is the earliest sequence that can supersede this legacy row.
+	ObservedBefore int64 `json:"-"`
+}
+
+// TakesPrecedenceOver sorts the activity listing by display time. Proof
+// selection uses ledger order and checks all failures in the group.
+func (g GateEvidence) TakesPrecedenceOver(other GateEvidence) bool {
+	if g.CreatedAt.Equal(other.CreatedAt) {
+		return g.ExitCode != 0 && other.ExitCode == 0
+	}
+	return g.CreatedAt.After(other.CreatedAt)
 }
 
 // DecisionEvidence is a bounded reference to evidence used by a decision.
