@@ -388,10 +388,15 @@ only deletion-like observation.
 The collector is a hook for the Codex host that already owns `list_threads`.
 It does not call Codex, scrape session files, launch app-server, or infer task
 lifecycle from swarm worker state. Existing `tasks list` and `tasks status`
-provide immediate nonblocking daemon readback after `finish`;
-`tasks collect status` returns the staged page count and exact next cursor after
-an interrupted heartbeat. Opaque listing and wait cursors are preserved
-byte-for-byte.
+provide immediate nonblocking daemon readback after `finish`. Opaque listing
+and wait cursors are preserved byte-for-byte.
+
+After an interruption, `tasks collect status` reports the staged page count
+and the last page's exact next cursor. An empty next cursor or the 1,000-page
+limit stops paging. Status then shows `next_page=0` in text and omits
+`next_page` from JSON. The observation stays open until `tasks collect finish`
+publishes it. Use `window` if the page limit leaves a nonempty cursor.
+
 Unfinished collections older than seven days are pruned when a new observation
 starts, and the daemon refuses to exceed 1,000 simultaneously open
 observations.

@@ -66,6 +66,24 @@ func TestCLICodexTaskCollectionPersistsPagesAndFinishes(t *testing.T) {
 		t.Fatalf("page 2 error = %v", err)
 	}
 	out.Reset()
+	if err := c.run(statusArgs); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "state=open ") || !strings.Contains(out.String(), "next_page=0 ") {
+		t.Fatalf("terminal status = %q", out.String())
+	}
+	out.Reset()
+	if err := c.run(append(statusArgs, "--json")); err != nil {
+		t.Fatal(err)
+	}
+	var status map[string]json.RawMessage
+	if err := json.Unmarshal(out.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if string(status["pages"]) != "2" || status["next_page"] != nil || status["finalized_at"] != nil {
+		t.Fatalf("terminal JSON status = %s", out.String())
+	}
+	out.Reset()
 	finish := []string{"tasks", "collect", "finish", "--state", state, "--host", "desktop", "--observation", "heartbeat-7"}
 	if err := c.run(finish); err != nil {
 		t.Fatalf("finish error = %v", err)
